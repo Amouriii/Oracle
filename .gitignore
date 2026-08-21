@@ -1,4 +1,5 @@
 build/
+build-*/
 cmake-build-*/
 .venv/
 __pycache__/
@@ -22,3 +23,12 @@ configs/api_keys
 configs/models.sha256
 oracle-security.log
 models/
+
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
