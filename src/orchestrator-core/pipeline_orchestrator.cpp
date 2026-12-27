@@ -3,6 +3,7 @@
 #include "oracle/compute/blas.hpp"
 #include "oracle/model/quant.hpp"
 #include "oracle/runner/gguf_runner.hpp"
+#include "oracle/util/json.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -18,28 +19,7 @@ namespace {
 
 constexpr const char* kReleaseOp = "RELEASE";
 
-std::string json_escape(std::string_view s) {
-  std::string o;
-  o.reserve(s.size() + 8);
-  for (char c : s) {
-    switch (c) {
-      case '"': o += "\\\""; break;
-      case '\\': o += "\\\\"; break;
-      case '\n': o += "\\n"; break;
-      case '\r': o += "\\r"; break;
-      case '\t': o += "\\t"; break;
-      default:
-        if (static_cast<unsigned char>(c) < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-          o += buf;
-        } else {
-          o += c;
-        }
-    }
-  }
-  return o;
-}
+std::string json_escape(std::string_view s) { return json::escape(s); }
 
 double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -248,6 +228,7 @@ Status PipelineOrchestrator::start_transport() {
   opt.bind_host = "0.0.0.0";
   opt.port = me->transport_port;
   opt.heartbeat_port = me->heartbeat_port;
+  opt.heartbeat_interval_ms = cfg_.heartbeat_interval_ms;
   opt.mtu = cfg_.mtu;
   opt.local_payload_bytes = std::max<uint64_t>(cfg_.model.hidden_dim * 4ull, 8192ull * 2ull);
   auto st = tx_.listen(opt);
@@ -330,8 +311,23 @@ void PipelineOrchestrator::publish_local_status() {
   tx_.set_heartbeat_payload(w.encode_heartbeat());
 }
 
+void PipelineOrchestrator::set_http_stop_callback(std::function<void()> cb) {
+  std::lock_guard<std::mutex> g(http_stop_mu_);
+  http_stop_cb_ = std::move(cb);
+}
+
 void PipelineOrchestrator::stop() {
   running_.store(false);
+  {
+    std::function<void()> cb;
+    {
+      std::lock_guard<std::mutex> g(http_stop_mu_);
+      cb = http_stop_cb_;
+    }
+    if (cb) {
+      cb();
+    }
+  }
   scheduler_.shutdown();
   tx_.stop();
   if (router_.joinable()) {
@@ -549,18 +545,28 @@ void PipelineOrchestrator::reconcile_links() {
   }
 }
 
-KvCache* PipelineOrchestrator::kv_for(uint64_t seq_id, bool reset) {
+std::shared_ptr<KvCache> PipelineOrchestrator::kv_for(uint64_t seq_id, bool reset) {
   std::lock_guard<std::mutex> g(kv_mu_);
   auto it = kv_.find(seq_id);
   if (it == kv_.end()) {
     if (kv_.size() >= max_sequences_ && !kv_lru_.empty()) {
-      // Oldest sequence loses its cache; a request that comes back later simply
-      // re-prefills rather than growing memory without bound.
-      const uint64_t victim = kv_lru_.front();
-      kv_lru_.erase(kv_lru_.begin());
+      // Prefer evicting the oldest cache not held by an active request.
+      auto victim_it = kv_lru_.end();
+      for (auto lit = kv_lru_.begin(); lit != kv_lru_.end(); ++lit) {
+        const auto kit = kv_.find(*lit);
+        if (kit != kv_.end() && kit->second.use_count() == 1) {
+          victim_it = lit;
+          break;
+        }
+      }
+      if (victim_it == kv_lru_.end()) {
+        victim_it = kv_lru_.begin();
+      }
+      const uint64_t victim = *victim_it;
+      kv_lru_.erase(victim_it);
       kv_.erase(victim);
     }
-    auto cache = std::make_unique<KvCache>();
+    auto cache = std::make_shared<KvCache>();
     if (!cache->allocate(kv_layout_)) {
       return nullptr;
     }
@@ -576,7 +582,7 @@ KvCache* PipelineOrchestrator::kv_for(uint64_t seq_id, bool reset) {
   if (reset) {
     it->second->reset();
   }
-  return it->second.get();
+  return it->second;
 }
 
 void PipelineOrchestrator::drop_sequence(uint64_t seq_id) {
@@ -820,7 +826,7 @@ Status PipelineOrchestrator::generate(const GenerateRequest& req,
   }
 
   const uint64_t seq_id = req.seq_id ? req.seq_id : scheduler_.next_seq_id();
-  KvCache* kv = kv_for(seq_id, true);
+  std::shared_ptr<KvCache> kv = kv_for(seq_id, true);
   if (!kv) {
     return Status::fail(Errc::oom, "could not allocate a KV cache for this request");
   }
@@ -874,10 +880,16 @@ Status PipelineOrchestrator::generate(const GenerateRequest& req,
     produced += piece;
 
     bool hit_stop = false;
+    std::string emit_piece = piece;
     for (const auto& s : req.stop) {
       if (!s.empty() && produced.size() >= s.size() &&
           produced.compare(produced.size() - s.size(), s.size(), s) == 0) {
         produced.erase(produced.size() - s.size());
+        if (emit_piece.size() >= s.size()) {
+          emit_piece.erase(emit_piece.size() - s.size());
+        } else {
+          emit_piece.clear();
+        }
         hit_stop = true;
         break;
       }
@@ -885,7 +897,7 @@ Status PipelineOrchestrator::generate(const GenerateRequest& req,
 
     GenerateToken gt;
     gt.token_id = token;
-    gt.text = std::move(piece);
+    gt.text = std::move(emit_piece);
     gt.index = step;
     gt.stop = eog || hit_stop || (step + 1 == req.max_tokens);
     ++res.completion_tokens;
@@ -999,7 +1011,7 @@ Status PipelineOrchestrator::run_worker_loop() {
       continue;
     }
 
-    KvCache* kv = kv_for(in.header.seq_id, (in.header.flags & kFlagPrefill) != 0);
+    std::shared_ptr<KvCache> kv = kv_for(in.header.seq_id, (in.header.flags & kFlagPrefill) != 0);
     if (!kv) {
       security_.audit().alert("worker", "seq-" + std::to_string(in.header.seq_id),
                               "could not allocate a KV cache");

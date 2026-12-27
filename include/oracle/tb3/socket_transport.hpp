@@ -32,6 +32,7 @@ struct TransportOptions {
   std::string bind_host{"0.0.0.0"};
   uint16_t port{9200};
   uint16_t heartbeat_port{9100};
+  uint32_t heartbeat_interval_ms{200};
   int backlog{16};
   bool tcp_nodelay{true};
   bool reuseaddr{true};
@@ -141,7 +142,7 @@ class TB3SocketTransport {
  private:
   struct Conn {
     NodeId peer{0};
-    int fd{-1};
+    std::atomic<int> fd{-1};
     std::string host;
     uint16_t port{0};
     std::mutex send_mu;
@@ -166,6 +167,7 @@ class TB3SocketTransport {
 
   std::shared_ptr<Conn> find(NodeId peer) const;
   std::shared_ptr<Conn> adopt(NodeId peer, int fd, std::string host, uint16_t port);
+  void close_conn(const std::shared_ptr<Conn>& c);
   Status send_fd(Conn& c, const TensorHeader& hdr, std::span<const std::byte> payload);
   Status recv_fd(Conn& c, Tensor* out, int timeout_ms);
   void tune_socket(int fd) const;

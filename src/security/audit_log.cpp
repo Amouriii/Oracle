@@ -1,4 +1,5 @@
 #include "oracle/security/audit_log.hpp"
+#include "oracle/util/json.hpp"
 
 #include <ctime>
 #include <iomanip>
@@ -8,28 +9,7 @@
 namespace oracle::security {
 namespace {
 
-std::string json_escape(std::string_view s) {
-  std::string o;
-  o.reserve(s.size() + 8);
-  for (char c : s) {
-    switch (c) {
-      case '"': o += "\\\""; break;
-      case '\\': o += "\\\\"; break;
-      case '\n': o += "\\n"; break;
-      case '\r': o += "\\r"; break;
-      case '\t': o += "\\t"; break;
-      default:
-        if (static_cast<unsigned char>(c) < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-          o += buf;
-        } else {
-          o += c;
-        }
-    }
-  }
-  return o;
-}
+std::string json_escape(std::string_view s) { return json::escape(s); }
 
 std::string iso8601(std::chrono::system_clock::time_point tp) {
   const auto t = std::chrono::system_clock::to_time_t(tp);

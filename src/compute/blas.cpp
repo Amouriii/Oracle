@@ -3,6 +3,7 @@
 #include "oracle/compute/half.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <functional>
@@ -17,7 +18,7 @@
 namespace oracle::compute {
 namespace {
 
-int g_threads = 0;
+std::atomic<int> g_threads{0};
 
 int default_threads() {
   const unsigned hw = std::thread::hardware_concurrency();
@@ -57,11 +58,16 @@ class Pool {
       pending_ = static_cast<int>(workers_.size());
       ++epoch_;
     }
+    struct WaitGuard {
+      Pool* self;
+      ~WaitGuard() {
+        std::unique_lock<std::mutex> lk(self->mu_);
+        self->done_cv_.wait(lk, [&] { return self->pending_ == 0; });
+        self->fn_ = nullptr;
+      }
+    } wait_guard{this};
     cv_.notify_all();
     fn(0, size());
-    std::unique_lock<std::mutex> lk(mu_);
-    done_cv_.wait(lk, [&] { return pending_ == 0; });
-    fn_ = nullptr;
   }
 
  private:
@@ -132,9 +138,12 @@ inline void slice(int total, int idx, int count, int* lo, int* hi) {
 
 }  // namespace
 
-int thread_count() { return g_threads > 0 ? g_threads : default_threads(); }
+int thread_count() {
+  const int t = g_threads.load(std::memory_order_relaxed);
+  return t > 0 ? t : default_threads();
+}
 
-void set_thread_count(int n) { g_threads = n > 0 ? n : 0; }
+void set_thread_count(int n) { g_threads.store(n > 0 ? n : 0, std::memory_order_relaxed); }
 
 const char* backend_name() {
 #if defined(ORACLE_HAS_ACCELERATE)

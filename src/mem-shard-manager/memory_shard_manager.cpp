@@ -39,6 +39,19 @@ Status MemoryShardManager::assign_contiguous_layers() {
     return Status::fail(Errc::invalid_argument, "n_layers == 0");
   }
   const uint32_t n = static_cast<uint32_t>(cfg_.nodes.size());
+  // Preserve an explicit contiguous split if the config already specifies a
+  // complete partition of [0, L).
+  bool explicit_ok = cfg_.nodes.front().layers.start == 0 && cfg_.nodes.back().layers.end == L;
+  for (uint32_t i = 0; explicit_ok && i < n; ++i) {
+    if (cfg_.nodes[i].layers.end <= cfg_.nodes[i].layers.start) {
+      explicit_ok = false;
+    } else if (i > 0 && cfg_.nodes[i].layers.start != cfg_.nodes[i - 1].layers.end) {
+      explicit_ok = false;
+    }
+  }
+  if (explicit_ok) {
+    return Status::OK();
+  }
   uint32_t cursor = 0;
   for (uint32_t i = 0; i < n; ++i) {
     uint32_t take = (L - cursor) / (n - i);

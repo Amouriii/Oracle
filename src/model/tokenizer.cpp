@@ -11,7 +11,6 @@ namespace {
 
 // GGUF token_type values (llama_token_type).
 constexpr int32_t kTypeNormal = 1;
-constexpr int32_t kTypeUnknown = 2;
 constexpr int32_t kTypeControl = 3;
 constexpr int32_t kTypeUserDefined = 4;
 constexpr int32_t kTypeByte = 6;

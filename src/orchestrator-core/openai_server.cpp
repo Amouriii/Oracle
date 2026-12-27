@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <sstream>
 
 namespace oracle {
@@ -98,12 +99,40 @@ Status parse_request(const std::string& body, bool chat, ParsedChat* out) {
 
   GenerateRequest g;
   g.model = v.str("model");
-  g.max_tokens = static_cast<uint32_t>(v.num("max_tokens", v.num("max_completion_tokens", 256)));
+  const double raw_max = v.num("max_tokens", v.num("max_completion_tokens", 256));
+  if (!std::isfinite(raw_max) || raw_max < 0.0 || raw_max > 1000000.0) {
+    return Status::fail(Errc::invalid_argument, "max_tokens must be a non-negative integer");
+  }
+  g.max_tokens = static_cast<uint32_t>(raw_max);
   g.temperature = static_cast<float>(v.num("temperature", 0.0));
-  g.top_p = static_cast<float>(v.num("top_p", 1.0));
-  g.top_k = static_cast<uint32_t>(v.num("top_k", 0));
-  g.repeat_penalty = static_cast<float>(v.num("repetition_penalty", v.num("frequency_penalty", 0.0)) + 1.0);
-  g.seed = static_cast<uint64_t>(v.num("seed", 0));
+  const double raw_top_p = v.num("top_p", 1.0);
+  if (!std::isfinite(raw_top_p) || raw_top_p <= 0.0 || raw_top_p > 1.0) {
+    return Status::fail(Errc::invalid_argument, "top_p must be in (0, 1]");
+  }
+  g.top_p = static_cast<float>(raw_top_p);
+  const double raw_top_k = v.num("top_k", 0);
+  if (!std::isfinite(raw_top_k) || raw_top_k < 0.0) {
+    return Status::fail(Errc::invalid_argument, "top_k must be non-negative");
+  }
+  g.top_k = static_cast<uint32_t>(raw_top_k);
+  if (v.find("repetition_penalty")) {
+    const double rp = v.num("repetition_penalty", 1.0);
+    if (!std::isfinite(rp) || rp <= 0.0) {
+      return Status::fail(Errc::invalid_argument, "repetition_penalty must be > 0");
+    }
+    g.repeat_penalty = static_cast<float>(rp);
+  } else {
+    const double fp = v.num("frequency_penalty", 0.0);
+    if (!std::isfinite(fp) || fp < -2.0 || fp > 2.0) {
+      return Status::fail(Errc::invalid_argument, "frequency_penalty must be in [-2, 2]");
+    }
+    g.repeat_penalty = static_cast<float>(std::max(0.01, fp + 1.0));
+  }
+  const double raw_seed = v.num("seed", 0);
+  if (!std::isfinite(raw_seed) || raw_seed < 0.0) {
+    return Status::fail(Errc::invalid_argument, "seed must be non-negative");
+  }
+  g.seed = static_cast<uint64_t>(raw_seed);
   g.stream = v.boolean("stream", false);
   g.priority = static_cast<int>(v.num("priority", 0));
 
@@ -214,21 +243,28 @@ class Utf8Gate {
 };
 
 std::string chunk_json(const std::string& id, const std::string& model, const std::string& delta,
-                       const char* finish_reason, bool first) {
+                       const char* finish_reason, bool first, bool chat) {
   std::ostringstream os;
-  os << "{\"id\":\"" << escape(id) << "\",\"object\":\"chat.completion.chunk\",\"created\":" << now_unix()
-     << ",\"model\":\"" << escape(model) << "\",\"choices\":[{\"index\":0,\"delta\":{";
-  if (first) {
-    os << "\"role\":\"assistant\"";
-    if (!delta.empty()) {
-      os << ",";
+  if (chat) {
+    os << "{\"id\":\"" << escape(id) << "\",\"object\":\"chat.completion.chunk\",\"created\":" << now_unix()
+       << ",\"model\":\"" << escape(model) << "\",\"choices\":[{\"index\":0,\"delta\":{";
+    if (first) {
+      os << "\"role\":\"assistant\"";
+      if (!delta.empty()) {
+        os << ",";
+      }
     }
+    if (!delta.empty()) {
+      os << "\"content\":\"" << escape(delta) << "\"";
+    }
+    os << "},\"finish_reason\":" << (finish_reason ? "\"" + std::string(finish_reason) + "\"" : "null")
+       << "}]}";
+  } else {
+    os << "{\"id\":\"" << escape(id) << "\",\"object\":\"text_completion\",\"created\":" << now_unix()
+       << ",\"model\":\"" << escape(model) << "\",\"choices\":[{\"index\":0,\"text\":\"" << escape(delta)
+       << "\",\"finish_reason\":" << (finish_reason ? "\"" + std::string(finish_reason) + "\"" : "null")
+       << "}]}";
   }
-  if (!delta.empty()) {
-    os << "\"content\":\"" << escape(delta) << "\"";
-  }
-  os << "},\"finish_reason\":" << (finish_reason ? "\"" + std::string(finish_reason) + "\"" : "null")
-     << "}]}";
   return os.str();
 }
 
@@ -236,6 +272,11 @@ std::string chunk_json(const std::string& id, const std::string& model, const st
 
 Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
   httplib::Server svr;
+  orch.set_http_stop_callback([&svr] { svr.stop(); });
+  struct ClearStop {
+    PipelineOrchestrator* o;
+    ~ClearStop() { o->set_http_stop_callback({}); }
+  } clear_stop{&orch};
   auto& gate = orch.security();
 
   svr.set_payload_max_length(static_cast<size_t>(
@@ -403,7 +444,7 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
                   }
                   const std::string piece = utf8.push(t.text);
                   if (!piece.empty() || first) {
-                    write(chunk_json(completion_id, model_name, piece, nullptr, first));
+                    write(chunk_json(completion_id, model_name, piece, nullptr, first, chat));
                     first = false;
                   }
                   ++emitted;
@@ -418,7 +459,7 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
             } else {
               write(chunk_json(completion_id, model_name, utf8.flush(),
                                result.finish_reason.empty() ? "stop" : result.finish_reason.c_str(),
-                               first));
+                               first, chat));
               shared_admission->complete(result.completion_tokens);
             }
             const std::string done = "data: [DONE]\n\n";
@@ -432,8 +473,7 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
     }
 
     GenerateResult result;
-    std::string text;
-    st = orch.generate(parsed.gen, [&](const GenerateToken& t) { text += t.text; }, &result);
+    st = orch.generate(parsed.gen, nullptr, &result);
     if (!st) {
       admission.fail(st.message);
       gate.audit().warn("request", id.key_id, "generation failed: " + st.message);
@@ -448,9 +488,9 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
        << (chat ? "chat.completion" : "text_completion") << "\",\"created\":" << now_unix()
        << ",\"model\":\"" << escape(model_name) << "\",\"choices\":[{\"index\":0,";
     if (chat) {
-      os << "\"message\":{\"role\":\"assistant\",\"content\":\"" << escape(text) << "\"}";
+      os << "\"message\":{\"role\":\"assistant\",\"content\":\"" << escape(result.text) << "\"}";
     } else {
-      os << "\"text\":\"" << escape(text) << "\"";
+      os << "\"text\":\"" << escape(result.text) << "\"";
     }
     os << ",\"finish_reason\":\"" << escape(result.finish_reason) << "\"}]"
        << ",\"usage\":{\"prompt_tokens\":" << result.prompt_tokens

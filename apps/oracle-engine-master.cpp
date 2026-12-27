@@ -6,20 +6,44 @@
 #include "oracle/orch/pipeline_orchestrator.hpp"
 #include "oracle/security/api_keys.hpp"
 
+#include <atomic>
 #include <csignal>
 #include <cstring>
+#include <fcntl.h>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <unistd.h>
 
 namespace {
 
-oracle::PipelineOrchestrator* g_orch = nullptr;
+int g_sig_pipe[2]{-1, -1};
 
 void on_signal(int) {
-  if (g_orch) {
-    g_orch->stop();
+  if (g_sig_pipe[1] >= 0) {
+    const char byte = 1;
+    const ssize_t ignored = ::write(g_sig_pipe[1], &byte, 1);
+    (void)ignored;
   }
-  std::_Exit(0);
+}
+
+void init_signal_pipe() {
+  if (::pipe(g_sig_pipe) == 0) {
+    ::fcntl(g_sig_pipe[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(g_sig_pipe[1], F_SETFD, FD_CLOEXEC);
+    const int fl = ::fcntl(g_sig_pipe[1], F_GETFL, 0);
+    if (fl >= 0) {
+      ::fcntl(g_sig_pipe[1], F_SETFL, fl | O_NONBLOCK);
+    }
+  }
+}
+
+void close_signal_pipe() {
+  if (g_sig_pipe[1] >= 0) {
+    const char byte = 0;
+    const ssize_t ignored = ::write(g_sig_pipe[1], &byte, 1);
+    (void)ignored;
+  }
 }
 
 void usage() {
@@ -157,7 +181,32 @@ int main(int argc, char** argv) {
   }
 
   oracle::PipelineOrchestrator orch;
-  g_orch = &orch;
+  init_signal_pipe();
+  std::atomic<bool> shutting_down{false};
+  std::thread sig_watcher([&orch, &shutting_down] {
+    char b = 0;
+    if (g_sig_pipe[0] >= 0 && ::read(g_sig_pipe[0], &b, 1) > 0 && b != 0) {
+      shutting_down.store(true);
+      orch.stop();
+    }
+  });
+  struct SigCleanup {
+    std::thread* t;
+    ~SigCleanup() {
+      close_signal_pipe();
+      if (t->joinable()) {
+        t->join();
+      }
+      if (g_sig_pipe[0] >= 0) {
+        ::close(g_sig_pipe[0]);
+        g_sig_pipe[0] = -1;
+      }
+      if (g_sig_pipe[1] >= 0) {
+        ::close(g_sig_pipe[1]);
+        g_sig_pipe[1] = -1;
+      }
+    }
+  } sig_cleanup{&sig_watcher};
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
   std::signal(SIGPIPE, SIG_IGN);

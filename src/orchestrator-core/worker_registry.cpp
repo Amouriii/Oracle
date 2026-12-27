@@ -1,9 +1,10 @@
 #include "oracle/orch/worker_registry.hpp"
-
 #include "oracle/shard/memory_shard_manager.hpp"
+#include "oracle/util/json.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -13,16 +14,7 @@
 namespace oracle {
 namespace {
 
-std::string json_escape(std::string_view s) {
-  std::string o;
-  for (char c : s) {
-    if (c == '"' || c == '\\') {
-      o += '\\';
-    }
-    o += (static_cast<unsigned char>(c) < 0x20) ? ' ' : c;
-  }
-  return o;
-}
+std::string json_escape(std::string_view s) { return json::escape(s); }
 
 // key=value pairs separated by ';' -- small, fits in one datagram, and needs no
 // JSON parser on the receiving side.
@@ -472,7 +464,12 @@ WorkerResources sample_local_resources(NodeId id, const std::string& host, const
   w.ram_total_bytes = snap.total_bytes;
   w.ram_free_bytes = snap.free_bytes;
 
-#if !defined(__APPLE__)
+#if defined(__APPLE__)
+  double loads[1]{};
+  if (getloadavg(loads, 1) == 1 && w.cpu_cores) {
+    w.cpu_load = std::clamp(loads[0] / static_cast<double>(w.cpu_cores), 0.0, 1.0);
+  }
+#else
   // /proc/loadavg is the cheapest portable proxy for "how busy is this box".
   std::ifstream la("/proc/loadavg");
   double one_min = 0.0;

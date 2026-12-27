@@ -4,8 +4,10 @@
 #include "oracle/model/quant.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace oracle {
 namespace {
@@ -148,13 +150,19 @@ Status weight_matvec(const WeightView& w, const float* x, float* y) {
     return Status::OK();
   }
 
+  std::atomic<bool> has_error{false};
+  std::mutex err_mu;
   Status first = Status::OK();
   compute::parallel_for(static_cast<int>(w.rows), [&](int lo, int hi) {
     std::vector<float>& buf = row_scratch(w.cols);
     for (int r = lo; r < hi; ++r) {
+      if (has_error.load(std::memory_order_relaxed)) {
+        return;
+      }
       auto st = dequantize_row(w.type, w.data + static_cast<size_t>(r) * w.row_bytes, buf.data(), w.cols);
       if (!st) {
-        if (first.ok()) {
+        if (!has_error.exchange(true, std::memory_order_relaxed)) {
+          std::lock_guard<std::mutex> g(err_mu);
           first = st;
         }
         return;

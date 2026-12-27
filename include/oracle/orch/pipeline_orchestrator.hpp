@@ -109,6 +109,7 @@ class PipelineOrchestrator {
   Status run_worker_loop();
 
   Status serve_openai(uint16_t port);
+  void set_http_stop_callback(std::function<void()> cb);
 
   [[nodiscard]] bool worker_alive(NodeId id) const;
   void on_heartbeat(NodeId id);
@@ -160,7 +161,7 @@ class PipelineOrchestrator {
   // Master side: bring every configured peer's activation link back up.
   void reconcile_links();
   void release_sequence(uint64_t seq_id);
-  KvCache* kv_for(uint64_t seq_id, bool reset);
+  std::shared_ptr<KvCache> kv_for(uint64_t seq_id, bool reset);
   void drop_sequence(uint64_t seq_id);
   [[nodiscard]] NodeId next_hop() const;
   [[nodiscard]] NodeId last_stage() const;
@@ -186,10 +187,13 @@ class PipelineOrchestrator {
   std::unordered_map<NodeId, HeartbeatState> hb_;
 
   mutable std::mutex kv_mu_;
-  std::unordered_map<uint64_t, std::unique_ptr<KvCache>> kv_;
+  std::unordered_map<uint64_t, std::shared_ptr<KvCache>> kv_;
   std::vector<uint64_t> kv_lru_;
   size_t max_sequences_{8};
   KvLayout kv_layout_{};
+
+  std::mutex http_stop_mu_;
+  std::function<void()> http_stop_cb_;
 
   std::mutex chan_mu_;
   std::unordered_map<uint64_t, std::shared_ptr<SeqChannel>> channels_;

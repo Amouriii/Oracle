@@ -75,6 +75,9 @@ Status MetalNodeRunner::load_layers(const ModelMeta& model, LayerRange layers, s
 Status MetalNodeRunner::load_layer_blob(uint32_t, std::span<const std::byte>) { return Status::OK(); }
 
 Status MetalNodeRunner::gemm_f32(uint32_t m, uint32_t n, uint32_t k, const float* a, const float* b, float* c) {
+  if (!a || !b || !c || m == 0 || n == 0 || k == 0) {
+    return Status::fail(Errc::invalid_argument, "metal gemm args");
+  }
   if (!impl_->device || !impl_->gemm) {
     auto st = impl_->init();
     if (!st) {
@@ -122,18 +125,17 @@ Status MetalNodeRunner::embed(std::span<const int32_t> tokens, Tensor* out) {
 
 Status MetalNodeRunner::forward(std::span<const std::byte> in, KvCache& kv, Tensor* out) {
   const uint32_t h = model_.hidden_dim ? model_.hidden_dim : 8;
+  if (h > 1024 || in.size() < h * sizeof(float) || !(model_.act_dtype == DType::F32 || in.size() == h * 4)) {
+    AccelerateRunner cpu;
+    cpu.load_layers(model_, layers_, {});
+    return cpu.forward(in, kv, out);
+  }
   std::vector<float> ident(static_cast<size_t>(h) * h, 0.f);
   for (uint32_t i = 0; i < h; ++i) {
     ident[i * h + i] = 1.f;
   }
   std::vector<float> x(h, 0.f);
-  if (in.size() >= h * sizeof(float) && (model_.act_dtype == DType::F32 || in.size() == h * 4)) {
-    std::memcpy(x.data(), in.data(), h * 4);
-  } else {
-    AccelerateRunner cpu;
-    cpu.load_layers(model_, layers_, {});
-    return cpu.forward(in, kv, out);
-  }
+  std::memcpy(x.data(), in.data(), h * 4);
   std::vector<float> y(h, 0.f);
   auto st = gemm_f32(1, h, h, x.data(), ident.data(), y.data());
   if (!st) {

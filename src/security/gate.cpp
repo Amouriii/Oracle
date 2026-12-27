@@ -1,4 +1,5 @@
 #include "oracle/security/gate.hpp"
+#include "oracle/util/json.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -7,16 +8,7 @@
 namespace oracle::security {
 namespace {
 
-std::string json_escape(std::string_view s) {
-  std::string o;
-  for (char c : s) {
-    if (c == '"' || c == '\\') {
-      o += '\\';
-    }
-    o += c;
-  }
-  return o;
-}
+std::string json_escape(std::string_view s) { return json::escape(s); }
 
 }  // namespace
 

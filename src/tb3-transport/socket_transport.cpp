@@ -39,7 +39,7 @@ bool wait_fd(int fd, short events, int timeout_ms) {
   pfd.fd = fd;
   pfd.events = events;
   const int r = poll(&pfd, 1, timeout_ms);
-  return r > 0 && (pfd.revents & events) != 0;
+  return r > 0 && (pfd.revents & (events | POLLHUP | POLLERR | POLLNVAL)) != 0;
 }
 
 // Accepts a dotted quad or a hostname.  Compose service names and mDNS names
@@ -145,18 +145,37 @@ void TB3SocketTransport::set_heartbeat_payload(std::string payload) {
   hb_payload_ = std::move(payload);
 }
 
+void TB3SocketTransport::close_conn(const std::shared_ptr<Conn>& c) {
+  if (!c) {
+    return;
+  }
+  const int fd_peek = c->fd.load(std::memory_order_acquire);
+  if (fd_peek >= 0) {
+    ::shutdown(fd_peek, SHUT_RDWR);
+  }
+  std::scoped_lock lk(c->send_mu, c->recv_mu);
+  const int old = c->fd.exchange(-1, std::memory_order_acq_rel);
+  if (old >= 0) {
+    ::close(old);
+  }
+  {
+    std::lock_guard<std::mutex> ag(c->ack_mu);
+    c->ack_cv.notify_all();
+  }
+}
+
 void TB3SocketTransport::stop() {
   running_.store(false);
+  std::vector<std::shared_ptr<Conn>> to_close;
   {
     std::lock_guard<std::mutex> g(mu_);
     for (auto& [id, c] : conns_) {
-      if (c && c->fd >= 0) {
-        ::shutdown(c->fd, SHUT_RDWR);
-        ::close(c->fd);
-        c->fd = -1;
-      }
+      to_close.push_back(c);
     }
     conns_.clear();
+  }
+  for (const auto& c : to_close) {
+    close_conn(c);
   }
   if (hb_thread_.joinable()) {
     hb_thread_.join();
@@ -182,11 +201,7 @@ void TB3SocketTransport::disconnect(NodeId peer) {
     c = it->second;
     conns_.erase(it);
   }
-  if (c && c->fd >= 0) {
-    ::shutdown(c->fd, SHUT_RDWR);
-    ::close(c->fd);
-    c->fd = -1;
-  }
+  close_conn(c);
 }
 
 std::shared_ptr<TB3SocketTransport::Conn> TB3SocketTransport::find(NodeId peer) const {
@@ -218,10 +233,8 @@ std::shared_ptr<TB3SocketTransport::Conn> TB3SocketTransport::adopt(NodeId peer,
     }
     conns_[peer] = c;
   }
-  if (old && old->fd >= 0) {
-    ::shutdown(old->fd, SHUT_RDWR);
-    ::close(old->fd);
-    old->fd = -1;
+  if (old) {
+    close_conn(old);
     reconnects_.fetch_add(1, std::memory_order_relaxed);
   }
   return c;
@@ -372,7 +385,7 @@ Status TB3SocketTransport::accept_registration(int timeout_ms, Handshake* out) {
   // Read the hello on a temporary connection so an unauthenticated peer is
   // never registered under a node id it has not proved it owns.
   Conn tmp;
-  tmp.fd = cfd;
+  tmp.fd.store(cfd, std::memory_order_release);
   tmp.host = ip;
   tmp.port = ntohs(peer.sin_port);
   Tensor frame;
@@ -416,7 +429,7 @@ Status TB3SocketTransport::accept_registration(int timeout_ms, Handshake* out) {
     ::close(cfd);
     return Status::fail(Errc::invalid_argument, "registration refused: " + reason);
   }
-  tmp.fd = -1;  // ownership moves to the registry below
+  tmp.fd.store(-1, std::memory_order_release);  // ownership moves to the registry below
   adopt(h.node_id, cfd, ip, ntohs(peer.sin_port));
   if (out) {
     *out = h;
@@ -495,7 +508,8 @@ Status TB3SocketTransport::register_with(NodeId peer, const Handshake& hello, in
 }
 
 Status TB3SocketTransport::send_fd(Conn& c, const TensorHeader& hdr, std::span<const std::byte> payload) {
-  if (c.fd < 0) {
+  const int fd = c.fd.load(std::memory_order_acquire);
+  if (fd < 0) {
     return Status::fail(Errc::disconnected, "no connection");
   }
   if (payload.size() != hdr.nbytes) {
@@ -531,13 +545,13 @@ Status TB3SocketTransport::send_fd(Conn& c, const TensorHeader& hdr, std::span<c
       skip = 0;
       ++nv;
     }
-    const ssize_t w = writev(c.fd, cur, nv);
+    const ssize_t w = writev(fd, cur, nv);
     if (w < 0) {
       if (errno == EINTR) {
         continue;
       }
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        if (!wait_fd(c.fd, POLLOUT, opt_.send_timeout_ms)) {
+        if (!wait_fd(fd, POLLOUT, opt_.send_timeout_ms)) {
           c.errors.fetch_add(1, std::memory_order_relaxed);
           return Status::fail(Errc::timeout, "send timeout");
         }
@@ -558,7 +572,8 @@ Status TB3SocketTransport::recv_fd(Conn& c, Tensor* out, int timeout_ms) {
   if (!out) {
     return Status::fail(Errc::invalid_argument, "null out");
   }
-  if (c.fd < 0) {
+  const int fd = c.fd.load(std::memory_order_acquire);
+  if (fd < 0) {
     return Status::fail(Errc::disconnected, "no connection");
   }
   const auto t0 = std::chrono::steady_clock::now();
@@ -573,10 +588,10 @@ Status TB3SocketTransport::recv_fd(Conn& c, Tensor* out, int timeout_ms) {
         return Status::fail(Errc::timeout, "read timeout");
       }
       const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-      if (!wait_fd(c.fd, POLLIN, static_cast<int>(left))) {
+      if (!wait_fd(fd, POLLIN, static_cast<int>(left))) {
         return Status::fail(Errc::timeout, "read timeout");
       }
-      const ssize_t r = ::read(c.fd, b + off, n - off);
+      const ssize_t r = ::read(fd, b + off, n - off);
       if (r < 0) {
         if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
           continue;
@@ -677,7 +692,7 @@ Status TB3SocketTransport::recv_any(NodeId* from, Tensor* out, int timeout_ms) {
     std::lock_guard<std::mutex> g(mu_);
     live.reserve(conns_.size());
     for (auto& [id, c] : conns_) {
-      if (c && c->fd >= 0) {
+      if (c && c->fd.load(std::memory_order_acquire) >= 0) {
         live.push_back(c);
       }
     }
@@ -690,7 +705,7 @@ Status TB3SocketTransport::recv_any(NodeId* from, Tensor* out, int timeout_ms) {
   std::vector<pollfd> pfds;
   pfds.reserve(live.size());
   for (const auto& c : live) {
-    pfds.push_back(pollfd{c->fd, POLLIN, 0});
+    pfds.push_back(pollfd{c->fd.load(std::memory_order_acquire), POLLIN, 0});
   }
   const int r = poll(pfds.data(), pfds.size(), timeout_ms);
   if (r < 0) {
@@ -734,7 +749,7 @@ Status TB3SocketTransport::recv_local(Tensor* out) {
 
 bool TB3SocketTransport::connected(NodeId peer) const {
   const auto c = find(peer);
-  return c && c->fd >= 0;
+  return c && c->fd.load(std::memory_order_acquire) >= 0;
 }
 
 std::vector<PeerStats> TB3SocketTransport::peers() const {
@@ -752,7 +767,7 @@ std::vector<PeerStats> TB3SocketTransport::peers() const {
     p.id = c->peer;
     p.host = c->host;
     p.port = c->port;
-    p.connected = c->fd >= 0;
+    p.connected = c->fd.load(std::memory_order_acquire) >= 0;
     p.bytes_sent = c->bytes_sent.load();
     p.bytes_recv = c->bytes_recv.load();
     p.frames_sent = c->frames_sent.load();
@@ -804,6 +819,7 @@ Status TB3SocketTransport::start_heartbeat(NodeId self,
     ::close(fd);
     return st;
   }
+  set_nonblock(fd);
   hb_fd_ = fd;
   running_.store(true);
   hb_thread_ = std::thread([this] { hb_loop(); });
@@ -812,36 +828,59 @@ Status TB3SocketTransport::start_heartbeat(NodeId self,
 
 void TB3SocketTransport::hb_loop() {
   // Datagram layout: magic | node id | payload (a short status blob the master
-  // folds into worker load tracking).
+  // folds into worker load tracking).  Paced strictly by heartbeat_interval_ms
+  // so incoming heartbeats cannot trigger a UDP ping-pong storm.
+  const auto interval = std::chrono::milliseconds(std::max<uint32_t>(50, opt_.heartbeat_interval_ms));
+  auto next_send = std::chrono::steady_clock::now();
+
+  std::vector<sockaddr_in> dests;
+  dests.reserve(hb_peers_.size());
+  for (const auto& [host, port] : hb_peers_) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    if (resolve_host(host, &a.sin_addr)) {
+      dests.push_back(a);
+    }
+  }
+
   while (running_.load()) {
-    std::string payload;
-    {
-      std::lock_guard<std::mutex> g(hb_mu_);
-      payload = hb_payload_;
-    }
-    std::vector<uint8_t> buf(8 + payload.size());
-    std::memcpy(buf.data(), &kTensorMagic, 4);
-    std::memcpy(buf.data() + 4, &self_id_, 4);
-    if (!payload.empty()) {
-      std::memcpy(buf.data() + 8, payload.data(), payload.size());
-    }
-    for (const auto& [host, port] : hb_peers_) {
-      sockaddr_in a{};
-      a.sin_family = AF_INET;
-      a.sin_port = htons(port);
-      if (!resolve_host(host, &a.sin_addr)) {
-        continue;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next_send) {
+      std::string payload;
+      {
+        std::lock_guard<std::mutex> g(hb_mu_);
+        payload = hb_payload_;
       }
-      sendto(hb_fd_, buf.data(), buf.size(), 0, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+      std::vector<uint8_t> buf(8 + payload.size());
+      std::memcpy(buf.data(), &kTensorMagic, 4);
+      std::memcpy(buf.data() + 4, &self_id_, 4);
+      if (!payload.empty()) {
+        std::memcpy(buf.data() + 8, payload.data(), payload.size());
+      }
+      for (const auto& a : dests) {
+        (void)sendto(hb_fd_, buf.data(), buf.size(), 0, reinterpret_cast<const sockaddr*>(&a), sizeof(a));
+      }
+      next_send = now + interval;
     }
 
+    const auto wait_ms = std::clamp<int>(
+        static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(next_send - std::chrono::steady_clock::now())
+                .count()),
+        1, 50);
     pollfd pfd{hb_fd_, POLLIN, 0};
-    if (poll(&pfd, 1, 200) > 0) {
-      sockaddr_in from{};
-      socklen_t sl = sizeof(from);
-      uint8_t rbuf[1500];
-      const ssize_t n = recvfrom(hb_fd_, rbuf, sizeof(rbuf), 0, reinterpret_cast<sockaddr*>(&from), &sl);
-      if (n >= 8) {
+    if (poll(&pfd, 1, wait_ms) > 0 && (pfd.revents & POLLIN) != 0) {
+      // Drain all ready datagrams in this tick without sending early.
+      for (int drained = 0; drained < 32 && running_.load(); ++drained) {
+        sockaddr_in from{};
+        socklen_t sl = sizeof(from);
+        uint8_t rbuf[1500];
+        const ssize_t n = recvfrom(hb_fd_, rbuf, sizeof(rbuf), MSG_DONTWAIT,
+                                   reinterpret_cast<sockaddr*>(&from), &sl);
+        if (n < 8) {
+          break;
+        }
         uint32_t magic = 0;
         NodeId id = 0;
         std::memcpy(&magic, rbuf, 4);

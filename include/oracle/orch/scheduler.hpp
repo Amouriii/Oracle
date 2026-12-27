@@ -137,6 +137,7 @@ class Scheduler {
   void release_slot(const RequestTicket& t);
   void finish(const RequestTicket& t);
   [[nodiscard]] Status stages_ready() const;
+  [[nodiscard]] Status stages_ready_locked() const;
   [[nodiscard]] bool my_turn_locked(const std::string& id) const;
   void record_locked(const RequestTicket& t);
 

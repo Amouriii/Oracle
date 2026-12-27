@@ -97,6 +97,7 @@ class LlamaCppRunner final : public NodeRunner {
 
   // Non-null once a GGUF file has been loaded: the real execution path.
   [[nodiscard]] NodeRunner* backend() const noexcept { return impl_.get(); }
+  [[nodiscard]] bool library_linked() const noexcept { return library_linked_; }
 
  private:
   ModelMeta model_{};

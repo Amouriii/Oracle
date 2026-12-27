@@ -81,6 +81,20 @@ vram_budget_gb = 4
   std::cout << "test_shard_plan ok feasible=" << plan.feasible << " kv_bytes=" << plan.kv_bytes_total
             << " reason=" << plan.reason << "\n";
 
+  // Explicit contiguous layer splits must be preserved instead of overwritten.
+  {
+    oracle::ClusterConfig explicit_cfg = cfg;
+    explicit_cfg.nodes[0].layers = {0, 10};
+    explicit_cfg.nodes[1].layers = {10, 50};
+    explicit_cfg.nodes[2].layers = {50, 80};
+    oracle::MemoryShardManager emgr(explicit_cfg);
+    oracle::ShardPlan eplan;
+    CHECK_OK(emgr.plan(&eplan));
+    CHECK(eplan.nodes[0].layers.start == 0 && eplan.nodes[0].layers.end == 10);
+    CHECK(eplan.nodes[1].layers.start == 10 && eplan.nodes[1].layers.end == 50);
+    CHECK(eplan.nodes[2].layers.start == 50 && eplan.nodes[2].layers.end == 80);
+  }
+
   oracle::PressureMonitor pm;
   const auto snap = pm.sample();
   std::cout << "host total_gb=" << (snap.total_bytes / (1ull << 30)) << " free_gb="

@@ -1,6 +1,7 @@
 #include "oracle/security/api_keys.hpp"
 
 #include "oracle/security/integrity.hpp"
+#include "oracle/util/json.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -11,16 +12,7 @@
 namespace oracle::security {
 namespace {
 
-std::string json_escape(std::string_view s) {
-  std::string o;
-  for (char c : s) {
-    if (c == '"' || c == '\\') {
-      o += '\\';
-    }
-    o += c;
-  }
-  return o;
-}
+std::string json_escape(std::string_view s) { return json::escape(s); }
 
 std::string trim(std::string s) {
   const auto a = s.find_first_not_of(" \t\r\n");

@@ -1,4 +1,5 @@
 #include "oracle/orch/scheduler.hpp"
+#include "oracle/util/json.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -7,16 +8,7 @@
 namespace oracle {
 namespace {
 
-std::string json_escape(std::string_view s) {
-  std::string o;
-  for (char c : s) {
-    if (c == '"' || c == '\\') {
-      o += '\\';
-    }
-    o += (static_cast<unsigned char>(c) < 0x20) ? ' ' : c;
-  }
-  return o;
-}
+std::string json_escape(std::string_view s) { return json::escape(s); }
 
 std::string make_request_id(uint64_t n) {
   char buf[32];
@@ -137,6 +129,11 @@ void Scheduler::set_requirement(const ResourceRequirement& need) {
 }
 
 Status Scheduler::stages_ready() const {
+  std::lock_guard<std::mutex> g(mu_);
+  return stages_ready_locked();
+}
+
+Status Scheduler::stages_ready_locked() const {
   if (!registry_ || stages_.empty()) {
     return Status::OK();
   }
@@ -218,7 +215,7 @@ Admission Scheduler::admit(const std::string& api_key_id, const std::string& mod
     }
     // Only check the mesh once this request is actually next in line, so a
     // transient outage does not spin every waiter.
-    stage_status = stages_ready();
+    stage_status = stages_ready_locked();
     return true;
   });
 
@@ -350,11 +347,16 @@ std::vector<RequestTicket> Scheduler::in_flight() const {
 
 std::string Scheduler::to_json() const {
   const auto s = stats();
+  SchedulerConfig cfg;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    cfg = cfg_;
+  }
   std::ostringstream os;
-  os << "{\"config\":{\"max_concurrent\":" << cfg_.max_concurrent
-     << ",\"max_queue_depth\":" << cfg_.max_queue_depth
-     << ",\"queue_timeout_ms\":" << cfg_.queue_timeout_ms
-     << ",\"request_timeout_ms\":" << cfg_.request_timeout_ms << "}";
+  os << "{\"config\":{\"max_concurrent\":" << cfg.max_concurrent
+     << ",\"max_queue_depth\":" << cfg.max_queue_depth
+     << ",\"queue_timeout_ms\":" << cfg.queue_timeout_ms
+     << ",\"request_timeout_ms\":" << cfg.request_timeout_ms << "}";
   os << ",\"stats\":{\"submitted\":" << s.submitted << ",\"completed\":" << s.completed
      << ",\"failed\":" << s.failed << ",\"rejected\":" << s.rejected << ",\"timed_out\":" << s.timed_out
      << ",\"running\":" << s.running << ",\"queued\":" << s.queued
