@@ -454,6 +454,24 @@ std::optional<WorkerResources> WorkerRegistry::best_for_stage(LayerRange layers,
   return best;
 }
 
+bool WorkerRegistry::stage_healthy(LayerRange layers, const ResourceRequirement& need) const {
+  std::lock_guard<std::mutex> g(mu_);
+  for (const auto& [id, w] : workers_) {
+    (void)id;
+    if (w.layers.start != layers.start || w.layers.end != layers.end) {
+      continue;
+    }
+    if (!w.healthy()) {
+      continue;
+    }
+    if (!need.model.empty() && !w.model.empty() && w.model != need.model) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 std::string WorkerRegistry::to_json() const {
   const auto all = snapshot();
   std::ostringstream os;

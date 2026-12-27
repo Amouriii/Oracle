@@ -125,6 +125,10 @@ class WorkerRegistry {
   // candidate is dead or over capacity.
   [[nodiscard]] std::optional<WorkerResources> best_for_stage(LayerRange layers,
                                                               const ResourceRequirement& need) const;
+  // True when at least one healthy, non-quarantined node owns exactly `layers`
+  // and matches the requested model (ignoring transient active_requests counts
+  // which the scheduler itself tracks atomically).
+  [[nodiscard]] bool stage_healthy(LayerRange layers, const ResourceRequirement& need) const;
 
   [[nodiscard]] std::string to_json() const;
 

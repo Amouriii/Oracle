@@ -231,6 +231,15 @@ ResourceRequirement PipelineOrchestrator::requirement() const {
   return r;
 }
 
+NodeId PipelineOrchestrator::prev_hop() const {
+  for (size_t i = 0; i < cfg_.nodes.size(); ++i) {
+    if (cfg_.nodes[i].id == self_ && i > 0) {
+      return cfg_.nodes[i - 1].id;
+    }
+  }
+  return self_;
+}
+
 NodeId PipelineOrchestrator::next_hop() const {
   for (size_t i = 0; i < cfg_.nodes.size(); ++i) {
     if (cfg_.nodes[i].id == self_ && i + 1 < cfg_.nodes.size()) {
@@ -426,39 +435,71 @@ Status PipelineOrchestrator::connect_peers() {
     return Status::OK();
   }
 
-  // A worker waits for the master's registration, then dials the node it must
-  // send its activations to.
-  Handshake peer;
-  auto st = tx_.accept_registration(60000, &peer);
-  if (!st) {
-    return Status::fail(st.code, "waiting for the master to register: " + st.message);
+  // A worker accepts inbound mTLS registrations from every expected upstream
+  // peer (master, plus its predecessor in the linear pipeline when distinct
+  // from master), regardless of arrival order, and dials next_hop once the
+  // master has registered.
+  const auto* master = cfg_.master();
+  const NodeId master_id = master ? master->id : 0;
+  const NodeId prev = prev_hop();
+  std::vector<NodeId> expected_inbound;
+  if (master && master_id != self_) {
+    expected_inbound.push_back(master_id);
   }
-  registry_.note_join(peer.node_id, {}, peer.runner, {peer.layer_start, peer.layer_end});
-
-  const NodeId next = next_hop();
-  if (next != self_) {
-    const auto* n = cfg_.find(next);
-    if (!n) {
-      return Status::fail(Errc::not_found, "next hop " + std::to_string(next) + " is not configured");
-    }
-    st = tx_.ensure_connected(next, n->host, n->transport_port, 30000);
-    if (!st) {
-      return Status::fail(st.code, "connecting to the next hop: " + st.message);
-    }
-    hello.nonce = security_.new_nonce();
-    hello.signature = security_.sign(self_, hello.nonce);
-    st = tx_.register_with(next, hello);
-    if (!st) {
-      return st;
-    }
-  } else {
-    // Last stage: logits go straight back to the master.
-    const auto* master = cfg_.master();
-    if (master && master->id != self_ && !tx_.connected(master->id)) {
-      st = tx_.ensure_connected(master->id, master->host, master->transport_port, 30000);
-      if (!st) {
-        return Status::fail(st.code, "connecting back to the master: " + st.message);
+  if (prev != self_ && prev != master_id) {
+    expected_inbound.push_back(prev);
+  }
+  auto all_inbound_connected = [&] {
+    for (NodeId pid : expected_inbound) {
+      if (!tx_.connected(pid)) {
+        return false;
       }
+    }
+    return true;
+  };
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  bool master_joined = (master_id == self_);
+  bool dialed_next = false;
+  while (!all_inbound_connected() || !dialed_next) {
+    if (!all_inbound_connected()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        return Status::fail(Errc::timeout, "waiting for inbound peer registration(s) timed out");
+      }
+      const int left_ms = static_cast<int>(std::min<int64_t>(
+          1000, std::max<int64_t>(
+                    50, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count())));
+      Handshake peer;
+      auto st = tx_.accept_registration(left_ms, &peer);
+      if (st) {
+        registry_.note_join(peer.node_id, {}, peer.runner, {peer.layer_start, peer.layer_end});
+        if (peer.node_id == master_id) {
+          master_joined = true;
+        }
+      } else if (st.code != Errc::timeout) {
+        security_.audit().warn("worker", "accept", "registration failed: " + st.message);
+      }
+    }
+    if (master_joined && !dialed_next) {
+      const NodeId next = next_hop();
+      if (next != self_) {
+        const auto* n = cfg_.find(next);
+        if (!n) {
+          return Status::fail(Errc::not_found, "next hop " + std::to_string(next) + " is not configured");
+        }
+        auto st = tx_.ensure_connected(next, n->host, n->transport_port, 30000);
+        if (!st) {
+          return Status::fail(st.code, "connecting to the next hop: " + st.message);
+        }
+        hello.nonce = security_.new_nonce();
+        hello.signature = security_.sign(self_, hello.nonce);
+        st = tx_.register_with(next, hello);
+        if (!st) {
+          return st;
+        }
+      }
+      dialed_next = true;
     }
   }
   return Status::OK();
@@ -891,7 +932,10 @@ Status PipelineOrchestrator::generate(const GenerateRequest& req,
   struct Release {
     PipelineOrchestrator* self;
     uint64_t seq;
-    ~Release() { self->release_sequence(seq); }
+    ~Release() {
+      self->release_sequence(seq);
+      self->publish_local_status();
+    }
   } release{this, seq_id};
 
   uint64_t rng = req.seed ? req.seed : (0x9E3779B97F4A7C15ull ^ seq_id);
@@ -1009,6 +1053,7 @@ Status PipelineOrchestrator::run_worker_loop() {
     return Status::fail(Errc::not_found, "self");
   }
   const NodeId next = next_hop();
+  const NodeId prev = prev_hop();
   const bool last = next == self_;
   const auto* master = cfg_.master();
   const NodeId reply_to = master ? master->id : 0;
@@ -1019,6 +1064,16 @@ Status PipelineOrchestrator::run_worker_loop() {
     auto st = tx_.recv_any(&from, &in, 250);
     if (!st) {
       if (st.code == Errc::timeout) {
+        const bool missing_master = master && reply_to != self_ && !tx_.connected(reply_to);
+        const bool missing_prev = prev != self_ && prev != reply_to && !tx_.connected(prev);
+        if (missing_master || missing_prev) {
+          Handshake peer;
+          if (tx_.accept_registration(50, &peer)) {
+            registry_.note_join(peer.node_id, {}, peer.runner, {peer.layer_start, peer.layer_end});
+            security_.audit().info("worker", "node-" + std::to_string(peer.node_id),
+                                   "registered with this node");
+          }
+        }
         continue;
       }
       if (st.code == Errc::not_found) {

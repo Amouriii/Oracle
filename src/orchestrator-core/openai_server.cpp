@@ -616,6 +616,7 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
                                          billing_tier);
               shared_admission->complete(result.completion_tokens);
             }
+            orch.publish_local_status();
             const std::string done = "data: [DONE]\n\n";
             sink.write(done.data(), done.size());
             sink.done();
@@ -630,12 +631,14 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
     st = orch.generate(parsed.gen, nullptr, &result);
     if (!st) {
       admission.fail(st.message);
+      orch.publish_local_status();
       gate.audit().warn("request", id.key_id, "generation failed: " + st.message);
       const int status = st.code == Errc::worker_dead ? 503 : (st.code == Errc::timeout ? 504 : 500);
       send_error(res, status, st.message, "server_error", std::string(errc_name(st.code)));
       return;
     }
     admission.complete(result.completion_tokens);
+    orch.publish_local_status();
 
     double charged = 0.0;
     double remaining = orch.ledger().balance(member_id);

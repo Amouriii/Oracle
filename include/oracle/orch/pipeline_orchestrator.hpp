@@ -173,6 +173,7 @@ class PipelineOrchestrator {
   void release_sequence(uint64_t seq_id);
   std::shared_ptr<KvCache> kv_for(uint64_t seq_id, bool reset);
   void drop_sequence(uint64_t seq_id);
+  [[nodiscard]] NodeId prev_hop() const;
   [[nodiscard]] NodeId next_hop() const;
   [[nodiscard]] NodeId last_stage() const;
   [[nodiscard]] std::vector<int32_t> tokenize(const std::string& text, bool add_bos) const;

@@ -138,8 +138,7 @@ Status Scheduler::stages_ready_locked() const {
     return Status::OK();
   }
   for (const auto& stage : stages_) {
-    const auto best = registry_->best_for_stage(stage, need_);
-    if (!best) {
+    if (!registry_->stage_healthy(stage, need_)) {
       return Status::fail(Errc::worker_dead,
                           "no healthy worker owns layers [" + std::to_string(stage.start) + ", " +
                               std::to_string(stage.end) + ")");
