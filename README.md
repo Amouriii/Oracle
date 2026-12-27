@@ -1,34 +1,34 @@
 # Oracle
 
-**Oracle** runs one large language model across several machines. Each node
-holds a contiguous slice of the model's layers in its own RAM; activations move
-between them over a Thunderbolt bridge (or plain ethernet) as packed tensors.
-The master exposes an OpenAI-compatible API, so anything that speaks to OpenAI
-speaks to Oracle.
+**Oracle** is a distributed LLM inference engine that pools RAM and compute across
+multiple machines. Each node holds a contiguous slice of a model's layers; the
+master/gateway owns token embedding (`token_embd`) and the output head
+(`lm_head`), so workers only ever process intermediate hidden states over
+mandatory **TLS 1.3 mTLS** links with post-request memory zeroization. The
+master exposes a strict **OpenAI-compatible HTTP API**.
 
-This exists because a 70B model at 4-bit needs ~40 GB of weights, which does not
-fit on one laptop but does fit across three. The 2018-era discrete GPUs in such
-machines have 2–4 GB of VRAM — nowhere near enough to matter — so Oracle treats
-the cluster's **RAM** as the resource being pooled and runs the maths on CPU.
+- **Architecture (authoritative v0.3+ design):** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- **Historical technical report (v0.1, prior to v0.2/M1 changes):** [`docs/oracle-technical-report.pdf`](docs/oracle-technical-report.pdf)
 
 ```
   client (curl / OpenAI SDK / any chat UI)
-       │  POST /v1/chat/completions          (SSE or buffered)
+       │  POST /v1/chat/completions          (SSE or buffered, default --bind 127.0.0.1)
        ▼
-  ┌─────────────────────────── MASTER · 10.10.0.1:8000 ───────────────────────────┐
-  │ API key check → rate limit → queue (priority) → concurrency slot              │
-  │ tokenise · embed · layers [0, a) · KV cache stays local                       │
-  └───────────────────────────────────┬───────────────────────────────────────────┘
-                                      │ f16 activations, packed ORCL frame
-                                      ▼
-                        WORKER 1 · layers [a, b) · KV local
-                                      │
-                                      ▼
-                        WORKER 2 · layers [b, L) + output head
-                                      │ f32 logits
-                                      ▼
-                    MASTER samples the next token and repeats
-        control plane: signed handshake on TCP, heartbeats on UDP :9100
+  ┌───────────────────── MASTER / GATEWAY · node 0 ──────────────────────┐
+  │ API key → rate limit → credit check → trust tier → priority queue    │
+  │ tokenise · embed · layers [0, a) · lm_head · sample · KV local       │
+  └───────────────────────────────┬──────────────────────────────────────┘
+                                  │ f16 hidden states, ORCL frame over TLS 1.3 mTLS
+                                  ▼
+                    WORKER 1 · layers [a, b) · KV local
+                    (no embed, no lm_head, zeroized after forward)
+                                  │
+                                  ▼
+                    WORKER 2 · layers [b, L) · KV local
+                    (returns final hidden states to master)
+                                  │
+                                  ▼
+                MASTER runs lm_head locally, samples, repeats
 ```
 
 ---
@@ -36,30 +36,20 @@ the cluster's **RAM** as the resource being pooled and runs the maths on CPU.
 ## Quick start
 
 ```bash
-scripts/build.sh                       # configure, build, run the test suite
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+ctest --test-dir build --output-on-failure
+scripts/e2e_test.sh
+```
+
+Or download a checkpoint and run single-node:
+
+```bash
 scripts/fetch_model.sh                 # ~1.1 GB TinyLlama Q4_K_M into models/
 MODEL=models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf SINGLE=1 NO_AUTH=1 \
   scripts/run_master.sh
 ```
 
-Then, in another shell:
-
-```bash
-curl http://127.0.0.1:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"Explain RoPE in one sentence."}],
-       "max_tokens":128}'
-```
-
 Open <http://127.0.0.1:8000/> for the dashboard.
-
-To check the whole stack without downloading anything — it builds a synthetic
-model, runs a real two-node mesh over TCP, and exercises auth, streaming,
-concurrency, worker death and recovery:
-
-```bash
-scripts/e2e_test.sh
-```
 
 ---
 
@@ -67,312 +57,300 @@ scripts/e2e_test.sh
 
 | Area | What it does |
 |---|---|
-| **Model** | GGUF reader, model recognition, dequantisers, llama-family transformer, tokeniser |
-| **Transport** | Packed tensor frames over TCP with `writev`, signed registration, reconnect, shared-memory local hop |
-| **Security** | API keys, rate limiting, size and concurrency caps, worker HMAC auth, model integrity, audit log |
-| **Orchestration** | Priority queue, request ids, concurrency, resource-aware worker scoring, timeouts |
-| **API & UI** | `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/cluster`, `/metrics`, dashboard |
-| **Deployment** | Static binaries, Dockerfile, Compose mesh, config files, startup scripts |
-
----
-
-## Models
-
-Oracle reads **GGUF** — llama.cpp's format — directly. Weights stay memory-mapped
-and quantised; a row is expanded to f32 inside the mat-vec and thrown away, so a
-4-bit 8B model stays around 4.5 GB resident rather than the ~32 GB an up-front
-f32 expansion would need.
-
-Inspect a file before deploying it:
-
-```bash
-./build/oracle-model-info models/model.gguf --split 32,32,32
-```
-
-```
-model         Llama-3.1-8B-Instruct
-architecture  llama
-quantisation  Q4_K_M (4.83 bits/weight)
-parameters    8.03B (8030261248)
-layers        32
-heads         32 q, 8 kv, head_dim 128
-memory
-  weights            4.58 GiB
-  kv per token       128.0 KiB (f16, all layers)
-  recommended RAM    5.9 GiB
-runnable by Oracle's gguf runner
-```
-
-**Quantisations executed:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
-Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K. Every one is checked against hand-built
-blocks in `tests/test_quant.cpp`.
-
-**Architectures executed:** the llama family graph — RMSNorm, RoPE,
-grouped-query attention with a KV cache, SwiGLU — which covers `llama`,
-`mistral`, `qwen2` (including its QKV biases), `minicpm`, `deepseek` and `olmo`.
-Any other GGUF is still *recognised* (`oracle-model-info` reports everything
-about it) but `inspect_gguf` marks it `supported_for_inference: false` with the
-reason, rather than running it and producing nonsense. The IQ-series
-quantisations are sized and reported but not yet dequantised.
-
-**Tokeniser** comes from the file's own vocabulary: SentencePiece merges with
-`<0xNN>` byte fallback, byte-level BPE with the embedded merge table, literal
-matching of control tokens, and chat templates for the chatml / llama2 /
-llama3 / mistral / gemma families.
-
----
-
-## Running a mesh
-
-Three machines on a Thunderbolt bridge (see
-[`scripts/tb3_bridge.md`](scripts/tb3_bridge.md) for the network setup). Every
-node needs **the same GGUF at the same path** — layer weights are read locally,
-not streamed, which is what keeps the link carrying only activations.
-
-Edit `configs/cluster.toml` so the `[[nodes]]` hosts match your machines, then:
-
-```bash
-# once, on any machine — this secret authenticates nodes to each other
-export ORACLE_CLUSTER_SECRET=$(openssl rand -hex 32)
-
-# on each worker (secret must match)
-NODE_ID=1 MODEL=/models/model.gguf scripts/run_worker.sh
-NODE_ID=2 MODEL=/models/model.gguf scripts/run_worker.sh
-
-# on the master, last: it dials the workers
-export ORACLE_API_KEYS="demo:$(openssl rand -hex 24)"
-MODEL=/models/model.gguf scripts/run_master.sh
-```
-
-Layers are split by node order. Oracle assigns contiguous ranges automatically;
-set `layer_start` / `layer_end` per node to override when the machines have
-different amounts of RAM.
-
-### Measuring the link first
-
-```bash
-# on the far node
-./build/oracle-engine-bench-net --listen --port 9200
-# on this node
-./build/oracle-engine-bench-net --host 10.10.0.2 --port 9200 --hidden 4096
-```
-
-It sweeps decode-sized through bulk-sized payloads and reports round-trip
-latency (p50/p99/min), one-way throughput and the transfer time for a single
-activation frame. A Thunderbolt 3 bridge should clear 8 Gb/s bulk with the
-decode hop well under 5 ms.
-
----
-
-## Docker
-
-```bash
-docker build -t oracle:latest .          # the build runs the test suite
-docker run --rm -p 8000:8000 \
-  -v "$PWD/models:/models:ro" \
-  oracle:latest \
-  oracle-engine-master --config /etc/oracle/single.toml \
-                       --model /models/model.gguf --no-auth
-```
-
-A three-container mesh on one host:
-
-```bash
-export ORACLE_CLUSTER_SECRET=$(openssl rand -hex 32)
-export ORACLE_API_KEYS="demo:$(openssl rand -hex 24)"
-MODEL=/absolute/path/model.gguf docker compose up
-```
-
----
-
-## API
-
-`Authorization: Bearer <key>` on everything except `/health`, `/v1/models`,
-`/metrics` and the dashboard (configurable).
-
-| Endpoint | Notes |
-|---|---|
-| `POST /v1/chat/completions` | Streaming and buffered. `stop`, `temperature`, `top_p`, `top_k`, `seed`, `priority`. |
-| `POST /v1/completions` | Legacy text completion. |
-| `GET /v1/models` | The loaded model plus its geometry and quantisation. |
-| `GET /health` | `ok` / `degraded` / `down`, and the live worker count. |
-| `GET /cluster` | Pipeline, per-node CPU/RAM/GPU, links, scheduler, security. Admin keys see the audit trail. |
-| `GET /metrics` | Prometheus text format. |
-| `GET /v1/security` | Admin only: full security state. |
-| `GET /` | Dashboard. |
-
-Responses carry an `X-Oracle-Request-Id` header, and buffered completions
-include an `oracle` block with `prefill_ms`, `decode_ms` and
-`tokens_per_second`.
-
-Because the API is OpenAI-shaped, the official SDKs work unchanged:
-
-```python
-from openai import OpenAI
-client = OpenAI(base_url="http://10.10.0.1:8000/v1", api_key="<your key>")
-print(client.chat.completions.create(
-    model="oracle", messages=[{"role": "user", "content": "hello"}]
-).choices[0].message.content)
-```
-
----
-
-## Security
-
-Oracle assumes the mesh sits on a network you do not fully trust.
-
-- **API keys** are stored as SHA-256 digests, never in the clear, and compared in
-  constant time. Generate one with `oracle-engine-master --generate-key`;
-  install it in `configs/api_keys` or `$ORACLE_API_KEYS`.
-- **Rate limiting** is a per-key token bucket. A source that keeps getting
-  rejected is parked for `ban_seconds`, so a spray costs one map lookup rather
-  than a signature check per packet.
-- **Request limits**: body size, prompt length, message count, `max_tokens`, and
-  both global and per-key concurrency caps.
-- **Workers authenticate** with HMAC-SHA256 over a fresh nonce using
-  `$ORACLE_CLUSTER_SECRET`. A node that cannot sign, or that claims an id not in
-  the config, is refused before it is registered.
-- **Frames declare their size up front** and are rejected before allocation when
-  they exceed the limit.
-- **Model integrity**: set `model_manifest` and `verify_model_integrity` to pin
-  each model file's SHA-256. An unknown file is recorded and flagged; a changed
-  one refuses to load.
-- **Audit log**: every admission decision, handshake and integrity check is
-  written as JSON and surfaced on the dashboard.
-
-Starting with `require_api_key = true` and no keys configured is a startup
-error, not a silent open door.
-
----
-
-## Reliability
-
-Every node sends a heartbeat every `heartbeat_interval_ms` carrying its live CPU
-load, free RAM, in-flight work and queue depth. After `heartbeat_misses` silent
-intervals a node is marked dead, dropped from the connection table, and — the
-part that matters — **removed from scheduling**: a request whose pipeline stage
-has no healthy worker is refused with `no healthy worker owns layers [a, b)`
-rather than dispatched into a black hole.
-
-Heartbeats travel over UDP and activations over TCP, so a node can be answering
-one while the other is down — exactly what a restarted worker looks like. A node
-counts as healthy only when **both** are up, and the master's reconnect loop is
-driven by the link state rather than the heartbeat: any configured peer without
-an open activation stream is re-dialled and re-handshaked, with backoff. A worker
-that loses its master goes back to waiting for a registration instead of exiting,
-so either side can restart independently.
-
-`scripts/e2e_test.sh` kills a worker mid-run and asserts all of this: the
-cluster degrades, requests are refused with a specific reason, the worker
-rejoins on its own, and inference resumes.
-
----
-
-## Configuration
-
-| File | Purpose |
-|---|---|
-| `configs/cluster.toml` | Three-node mesh; the documented reference |
-| `configs/single.toml` | One machine, whole model |
-| `configs/compose.toml` | Used by `docker-compose.yml` |
-| `configs/api_keys.example` | API key file format |
-
-Sections: `[cluster]` (ports, heartbeats, resident sequences), `[model]` (path
-and geometry), `[server]` (concurrency, queue depth, timeouts, threads),
-`[security]` (everything above), `[[nodes]]` (id, role, host, RAM budget,
-optional explicit layer range).
+| **Model** | GGUF v3 reader, model inspection, synthetic Q4_0/Q8_0/F32 generator, dequantisers, llama-family transformer, tokeniser |
+| **Transport & TLS** | Packed `ORCL` tensor frames over **mandatory OpenSSL 3 TLS 1.3 mTLS** (Ed25519 CA + optional SHA-256 cert pinning, zero plaintext fallback), HMAC handshake, reconnect, shared-memory local hop |
+| **Privacy & Security** | Gateway-owned `embed` + `lm_head`, `OPENSSL_cleanse` post-request/KV/scratch zeroization, `CanaryVerifier` tamper detection, API keys, rate limiting, abuse bans, audit log, loopback-by-default HTTP bind |
+| **Economy** | Thread-safe persistent `CreditLedger` (idempotent starter grant, compute-weighted multipliers, prefill discount, atomic write/fsync/rename, quarantine forfeiture) |
+| **Backends & DAG** | `BackendRegistry` (CPU/Accelerate/Metal/CUDA/Vulkan/HIP/SYCL discovery, `--device`, `--cpu-only`, `--max-vram`, plugin-dir traversal guard) and single-level `TaskDag` + `validate_tool_calls` |
+| **Orchestration** | Priority queue, request IDs, concurrency, resource-aware scoring, `trust_tier` / `pool_role` / sticky `quarantined` heartbeats, multi-predecessor worker accept loop |
+| **OpenAI API & UI** | `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/credits`, `/v1/nodes`, `/health`, `/cluster`, `/metrics`, `/v1/security`, dashboard |
 
 ---
 
 ## Build
 
+### Prerequisites
+
+- **CMake ≥ 3.20** and a **C++20** compiler (Apple Clang / Clang / GCC)
+- **OpenSSL 3** (mandatory for TLS 1.3 mTLS — zero plaintext fallback):
+  - **macOS:** `brew install openssl@3` (CMake auto-hints `/opt/homebrew/opt/openssl@3` and `/usr/local/opt/openssl@3`)
+  - **Debian / Ubuntu:** `sudo apt-get install libssl-dev`
+- `cpp-httplib` is vendored in `third_party/`; JSON, BLAS kernels, and `CreditLedger`/`CanaryVerifier` are all in-tree. On macOS, Accelerate is linked automatically and a Metal GEMM path is included.
+
+### Release build
+
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure
 ```
 
-Requires CMake ≥ 3.20 and a C++20 compiler. No external dependencies:
-`cpp-httplib` is vendored, and SHA-256, HMAC, JSON and the BLAS kernels are all
-in-tree. On macOS the compute layer uses Accelerate and a Metal GEMM is
-available; elsewhere it uses a portable threaded CPU backend. Options:
-`-DORACLE_BUILD_PYTHON=ON`, `-DORACLE_BUILD_TESTS=OFF`,
-`-DORACLE_NATIVE_ARCH=ON`.
-
-### Tests
-
-| Test | Covers |
-|---|---|
-| `protocol`, `ring_buffer`, `transport_tcp` | Wire format, shared-memory ring, TCP round trip |
-| `quant` | Every dequantiser against hand-built blocks; f16/bf16 conversions |
-| `gguf` | Recognition, single-node inference, **two-way split producing identical logits**, decode, KV isolation |
-| `tokenizer` | SPM merges, byte fallback, control tokens, chat templates |
-| `security` | Key handling, rate limits, bans, concurrency, validation, HMAC, integrity |
-| `scheduler` | Priority, queue shedding, timeouts, worker scoring, dead-stage refusal |
-| `shard_plan`, `pipeline_tiny` | Layer assignment against RAM budgets; end-to-end tiny pipeline |
-
-`test_gguf` also runs the same fixture quantised to Q8_0 and Q4_0 and checks the
-logits stay within the error those formats imply — which exercises
-dequantise-inside-the-mat-vec on the real graph, not just on isolated blocks.
-
-Tests use a `CHECK` macro rather than `assert`, so they keep checking in the
-default Release build.
-
-Two checks go beyond the unit suite:
+### Strict-warning build (`-Werror`)
 
 ```bash
-scripts/verify_reference.sh   # engine vs. an independent NumPy implementation
-scripts/e2e_test.sh           # a real two-node mesh driven through the HTTP API
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DORACLE_WERROR=ON
+cmake --build build -j
 ```
 
-`tests/reference_llama.py` re-implements the forward pass in NumPy, with its own
-GGUF parser and no shared code with the engine. Comparing against it is what
-catches a sign error in RoPE, a wrong grouped-query head mapping or a transposed
-projection — mistakes the engine's self-comparison would reproduce identically
-on both sides. On the fixture the two agree to ~6e-07.
+### Sanitizer builds
+
+```bash
+# AddressSanitizer + UndefinedBehaviorSanitizer
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DORACLE_SANITIZER=ASAN_UBSAN -DORACLE_WERROR=ON
+cmake --build build-asan -j
+ctest --test-dir build-asan --output-on-failure
+
+# ThreadSanitizer
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DORACLE_SANITIZER=TSAN -DORACLE_WERROR=ON
+cmake --build build-tsan -j
+ctest --test-dir build-tsan \
+  -R "ring_buffer|transport_tcp|tls_mtls|scheduler|credit_ledger|task_dag|gguf|security|canary|backend_registry" \
+  --output-on-failure
+```
+
+### Optional CMake flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `-DORACLE_WERROR=ON` | `OFF` | Treat compiler warnings as errors (`-Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Werror`) |
+| `-DORACLE_SANITIZER=ASAN_UBSAN\|TSAN` | `OFF` | Enable ASan+UBSan or TSan |
+| `-DORACLE_BUILD_PYTHON=ON` | `OFF` | Build the `pybind11` Python extension |
+| `-DORACLE_BUILD_TESTS=OFF` | `ON` | Skip building CTest unit/integration targets |
+| `-DORACLE_NATIVE_ARCH=ON` | `OFF` | Compile `oracle_compute` with `-march=native` |
+| `-DORACLE_HAS_LLAMA_CPP=ON` | `OFF` | Define `ORACLE_HAS_LLAMA_CPP=1` if linking llama.cpp |
+
+---
+
+## Test & Verify
+
+```bash
+# 16 unit and integration test suites (ring_buffer, protocol, shard_plan,
+# pipeline_tiny, transport_tcp, tls_mtls, gguf, quant, tokenizer, security,
+# scheduler, json, credit_ledger, canary, task_dag, backend_registry)
+ctest --test-dir build --output-on-failure
+
+# Compare forward pass against independent NumPy reference (~5.8e-07 max abs diff)
+scripts/verify_reference.sh
+
+# Full 2-node TLS 1.3 mTLS mesh end-to-end check (API, strict JSON, virtual
+# models, trust tiers, credits, streaming, concurrency, kill/recovery, audit log)
+scripts/e2e_test.sh
+
+# Reproducible loopback transport + synthetic Q4_0 inference benchmarks
+python3 scripts/benchmark.py
+```
+
+`scripts/benchmark.py` uses Python 3 stdlib only and supports `--iters N`,
+`--runs N`, `--max-tokens N`, `--scenarios LIST` (default:
+`small-1node,small-2node-mtls,small-3node-mtls,medium-2node-mtls`), and `--json`
+for raw machine-readable output.
+
+---
+
+## Models & Running a Mesh
+
+Generate or inspect GGUF files with `oracle-model-info`:
+
+```bash
+./build/oracle-model-info models/model.gguf --split 32,32,32
+./build/oracle-model-info --generate-synthetic /tmp/small_q4_0.gguf \
+  --layers 4 --hidden 512 --ff 1024 --heads 8 --kv-heads 4 --vocab 512 --ctx 256 --quant Q4_0
+```
+
+**Quantisations executed:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K.
+**Architectures executed:** llama family (`llama`, `mistral`, `qwen2`,
+`minicpm`, `deepseek`, `olmo`).
+
+### Mandatory Inter-Node TLS 1.3 mTLS
+
+All inter-node links (including localhost loopback) require OpenSSL 3 **TLS 1.3
+mTLS** — there is zero plaintext fallback. Generate an ephemeral Ed25519 CA and
+node certificates for local meshes or testing:
+
+```bash
+./build/oracle-engine-master --generate-certs certs/
+# Prints ca_cert, ca_fingerprint, and node{0,1,2}_{cert,key} paths (keys chmod 0600)
+```
+
+Pass the credentials on the command line (or via `[security]` in
+`configs/cluster.toml` / `configs/compose.toml`):
+
+```bash
+export ORACLE_CLUSTER_SECRET=$(openssl rand -hex 32)
+export ORACLE_API_KEYS="demo:$(openssl rand -hex 24)"
+
+# Worker 1 & Worker 2 (also accept --device FILTER, --cpu-only, --max-vram BYTES)
+./build/oracle-engine-worker --config configs/cluster.toml --id 1 --model /models/model.gguf \
+  --tls-ca certs/ca.crt --tls-cert certs/node1.crt --tls-key certs/node1.key \
+  --tls-pin "<ca_fingerprint>"
+
+./build/oracle-engine-worker --config configs/cluster.toml --id 2 --model /models/model.gguf \
+  --tls-ca certs/ca.crt --tls-cert certs/node2.crt --tls-key certs/node2.key \
+  --tls-pin "<ca_fingerprint>"
+
+# Master (defaults to --bind 127.0.0.1; also accepts --device, --cpu-only, --max-vram)
+./build/oracle-engine-master --config configs/cluster.toml --id 0 --model /models/model.gguf \
+  --tls-ca certs/ca.crt --tls-cert certs/node0.crt --tls-key certs/node0.key \
+  --tls-pin "<ca_fingerprint>"
+```
+
+> **Loopback-by-default HTTP:** `oracle-engine-master` binds HTTP to
+> `127.0.0.1` by default and refuses to bind plaintext HTTP to any non-loopback
+> address (`--bind 0.0.0.0`, etc.) unless `--allow-insecure-http` is explicitly
+> passed. Place a TLS terminator/proxy in front of the gateway for remote access.
+
+---
+
+## OpenAI-Compatible API
+
+By default, responses from `/v1/chat/completions` and `/v1/completions` emit
+**strict OpenAI JSON** with **no `"oracle"` extension field**. Pass
+`X-Oracle-Include-Metadata: true` to opt in to the `"oracle"` timing/credit
+object.
+
+| Endpoint | Auth | Notes |
+|---|---|---|
+| `GET /health` | Open (configurable) | `ok` / `degraded` / `down`, live worker count, uptime |
+| `GET /v1/models` | Open when health is open | Virtual models `oracle-auto`, `oracle-think`, `oracle-fast` + loaded model |
+| `GET /v1/credits` | Bearer key | Authenticated member `account`, `balance`, `quarantined`, and `policy` |
+| `GET /v1/nodes` | Bearer key | Local `BackendRegistry` devices + cluster nodes (`trust_tier`, `pool_role`, `quarantined`, health) |
+| `POST /v1/chat/completions` | Bearer key | Streaming (SSE) & buffered; strict OpenAI JSON by default |
+| `POST /v1/completions` | Bearer key | Legacy text completion; strict OpenAI JSON by default |
+| `GET /cluster` | Bearer key | Pipeline DAG, node stats, links, scheduler (admin sees full audit log) |
+| `GET /metrics` | Open | Prometheus text exposition format |
+| `GET /v1/security` | Admin key | Full security state |
+| `GET /` | Open | Single-page dashboard |
+
+### Response & Request Headers
+
+- **Response headers:** `X-Oracle-Request-Id`, `X-Oracle-Model-Tier` (`auto`|`think`|`fast`), `X-Oracle-Credits-Charged`, `X-Oracle-Credits-Remaining`
+- **Request headers:**
+  - `X-Oracle-Include-Metadata: true` — opt in to `"oracle":{...}` in JSON body
+  - `X-Oracle-Trust-Tier: standard|trusted|attested` — returns `400` on invalid value, `503` if the pipeline has no eligible healthy non-quarantined nodes satisfying that tier
+
+### `curl` Examples
+
+```bash
+export API_KEY="sk-oracle-..."
+export BASE="http://127.0.0.1:8000"
+
+# Health, models (lists oracle-auto, oracle-think, oracle-fast), credits, nodes
+curl -sS "${BASE}/health"
+curl -sS -H "Authorization: Bearer ${API_KEY}" "${BASE}/v1/models"
+curl -sS -H "Authorization: Bearer ${API_KEY}" "${BASE}/v1/credits"
+curl -sS -H "Authorization: Bearer ${API_KEY}" "${BASE}/v1/nodes"
+
+# Strict OpenAI chat completion (no "oracle" field in JSON; metadata in X-Oracle-* headers)
+curl -sSi -X POST "${BASE}/v1/chat/completions" \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"oracle-auto","messages":[{"role":"user","content":"hello"}],"max_tokens":16,"temperature":0}'
+
+# Opt-in metadata block + explicit trust tier + fast tier
+curl -sS -X POST "${BASE}/v1/chat/completions" \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -H "X-Oracle-Include-Metadata: true" \
+  -H "X-Oracle-Trust-Tier: standard" \
+  -d '{"model":"oracle-fast","messages":[{"role":"user","content":"hi"}],"max_tokens":16,"temperature":0}'
+
+# Legacy completions endpoint
+curl -sS -X POST "${BASE}/v1/completions" \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"oracle-think","prompt":"hello","max_tokens":16}'
+```
+
+---
+
+## Benchmarks
+
+### Measured Local Loopback Benchmarks (Encrypted TLS 1.3 mTLS + Synthetic Q4_0 GGUF)
+
+Captured via `python3 scripts/benchmark.py` on commit `4980903` (Release build,
+`-DORACLE_WERROR=ON`, zero compiler warnings).
+
+#### Host Environment
+
+| Property | Value |
+| --- | --- |
+| OS | macOS 15.8.3 (24H241) |
+| Kernel / Arch | `x86_64` — `Darwin ONouh.local 24.6.0 Darwin Kernel Version 24.6.0: Sun Oct 11 23:36:58 PDT 2026; root:xnu-11417.140.69.713.47~2/RELEASE_X86_64 x86_64` |
+| CPU | Intel(R) Core(TM) i5-8259U CPU @ 2.30GHz |
+| Cores (phys / logical) | 4 / 8 |
+| RAM | 16.0 GiB |
+| Compiler | `Apple clang version 17.0.0 (clang-1700.6.4.2)` |
+| OpenSSL | `OpenSSL 3.6.3 9 Jun 2026 (Library: OpenSSL 3.6.3 9 Jun 2026)` |
+| CMake | `cmake version 4.4.5` |
+| Python | 3.15.2 |
+| Git commit | `4980903` |
+
+#### Benchmark A — Encrypted TLS 1.3 mTLS Loopback Transport
+
+Iterations per payload: **200** | Protocol: **TLSv1.3 mTLS** | Units: `MB/s` = 10^6 B/s, `MiB/s` = 2^20 B/s, `Gb/s` = 10^9 b/s
+
+| Payload | RTT p50 (ms) | RTT p95 (ms) | RTT p99 (ms) | RTT min (ms) | One-way MB/s | One-way Gb/s | Round-trip MB/s | Round-trip Gb/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | 0.182 | 0.286 | 0.359 | 0.160 | 84.0 | 0.67 | 168.1 | 1.34 |
+| 128 KiB | 0.959 | 1.345 | 1.600 | 0.858 | 127.6 | 1.02 | 255.1 | 2.04 |
+| 1 MiB | 6.991 | 8.154 | 8.347 | 6.542 | 146.9 | 1.18 | 293.9 | 2.35 |
+| 8 MiB | 57.702 | 64.765 | 68.003 | 54.465 | 142.8 | 1.14 | 285.5 | 2.28 |
+
+- The **16 KiB decode-hop** frame clears the `< 5 ms` gate comfortably at **0.182 ms p50** (0.286 ms p95, 0.359 ms p99).
+- The **8 MiB bulk** loopback throughput (`142.8 MB/s` / `1.14 Gb/s` one-way, `285.5 MB/s` / `2.28 Gb/s` round-trip) reflects **single-core OpenSSL TLS 1.3 encryption/decryption over loopback** on this i5-8259U CPU — not Thunderbolt 3 NIC bandwidth.
+
+#### Synthetic Q4_0 GGUF Models
+
+| Model | Layers | Hidden | FF | Heads (Q/KV) | Vocab | Ctx | Quant | Size (MiB) | Gen (ms) |
+| --- | ---: | ---: | ---: | :---: | ---: | ---: | :---: | ---: | ---: |
+| small | 4 | 512 | 1024 | 8/4 | 512 | 256 | Q4_0 | 5.38 | 113.2 |
+| medium | 8 | 1024 | 2048 | 16/4 | 512 | 256 | Q4_0 | 38.90 | 716.3 |
+
+#### Benchmark B — Synthetic Q4_0 GGUF Inference Pipeline (OpenAI SSE)
+
+1 warmup + 5 timed streaming requests per scenario (`max_tokens=24`).
+
+| Scenario | Nodes | mTLS | TTFT p50/p95/p99 (ms) | Decode (tok/s) | ITL p50/p95/p99 (ms) | Peak Total RSS (MiB) |
+| --- | ---: | :---: | ---: | ---: | ---: | ---: |
+| `small-1node` | 1 | single | 240.2 / 245.1 / 245.9 | 205.80 | 4.6 / 7.1 / 10.4 | 11.5 |
+| `small-2node-mtls` | 2 | yes | 221.1 / 272.6 / 280.8 | 212.59 | 4.4 / 8.0 / 9.2 | 21.6 |
+| `small-3node-mtls` | 3 | yes | 326.3 / 357.1 / 360.1 | 150.94 | 6.3 / 9.3 / 14.8 | 29.2 |
+| `medium-2node-mtls` | 2 | yes | 1685.3 / 1864.3 / 1883.1 | 34.38 | 28.4 / 35.1 / 37.2 | 57.3 |
+
+#### Peak RSS Breakdown (MiB)
+
+| Scenario | Peak Simultaneous Total (MiB) | Per-process Peak (MiB) |
+| --- | ---: | --- |
+| `small-1node` | 11.5 | `master-0`: 11.5 |
+| `small-2node-mtls` | 21.6 | `master-0`: 11.2, `worker-1`: 10.4 |
+| `small-3node-mtls` | 29.2 | `master-0`: 9.7, `worker-1`: 9.0, `worker-2`: 10.5 |
+| `medium-2node-mtls` | 57.3 | `master-0`: 29.2, `worker-1`: 28.1 |
+
+### Theoretical 70B Q4 Thunderbolt 3 Projections (Analytical / Not Measured)
+
+> **Disclaimer:** The figures below are analytical back-of-the-envelope
+> estimates only. Real 70B multi-node Thunderbolt 3 hardware benchmarks have
+> **NOT** yet been measured on this platform.
+
+- **Weights:** ~40 GiB at Q4 split across 3 nodes ≈ **13–14 GiB/node** resident RAM (plus local KV cache, scaled by `context_length` and `n_kv_heads`).
+- **Decode activation payload:** 1 token × 8192 hidden dim × 2 B (F16) = **16 KiB** per pipeline hop (≈ 3.3 µs wire time at 40 Gb/s TB3 raw bandwidth, before TLS/TCP framing overhead).
+- **Primary bottleneck:** On CPU-only nodes, per-token latency is dominated by local memory bandwidth reading ~40 GiB of weights per generated token across the cluster, not inter-node activation transfers.
 
 ---
 
 ## Layout
 
 ```
-include/oracle/{types,compute,model,tb3,shard,orch,runner,security,util}
-src/{compute,model,tb3-transport,mem-shard-manager,orchestrator-core,metal-cpu-runner,security}
+include/oracle/{types,compute,economy,model,tb3,shard,orch,runner,security,util}
+src/{compute,economy,model,tb3-transport,mem-shard-manager,orchestrator-core,orch,metal-cpu-runner,security}
 apps/       oracle-engine-master · oracle-engine-worker · oracle-engine-bench-net · oracle-model-info
 configs/    cluster.toml · single.toml · compose.toml · api_keys.example
-scripts/    build.sh · run_master.sh · run_worker.sh · fetch_model.sh · e2e_test.sh · phase*.sh
-tests/      unit and integration tests, plus a synthetic GGUF fixture
+docs/       ARCHITECTURE.md · oracle-technical-report.pdf
+scripts/    build.sh · benchmark.py · e2e_test.sh · verify_reference.sh · run_master.sh · run_worker.sh
+tests/      16 CTest suites + NumPy reference + synthetic GGUF fixture
 ```
-
-### Wire format
-
-Packed `TensorHeader` — 76 bytes, magic **ORCL** — followed by the raw payload,
-sent as one `writev`. No protobuf or JSON on the hot path. The header carries
-dtype, shape, sequence id, token id, flags and a CRC32 of the payload, which is
-what lets the master demultiplex concurrent requests by sequence instead of
-assuming the next frame is its own. Two Oracle processes on one machine can use
-a POSIX shared-memory SPSC ring instead of the socket.
-
----
-
-## Known limits
-
-- **CPU only outside macOS.** The Metal path implements a GEMM, not the full
-  transformer; there is no CUDA backend. Throughput is bounded by memory
-  bandwidth.
-- **Prefill and decode are one token at a time per sequence.** There is no
-  continuous batching; concurrent requests interleave across pipeline stages
-  rather than sharing a batched forward pass.
-- **IQ-series quantisations** are recognised and sized but not dequantised.
-- **MoE, Mamba and encoder-decoder architectures** are not implemented.
-- **The pipeline is linear.** There is no tensor parallelism within a layer, and
-  no replica failover: if a stage's worker dies, requests are refused until it
-  returns.
-- **Verified against a reference implementation and synthetic models, not yet
-  against a published one.** The forward pass matches the NumPy reference to
-  ~6e-07 and the dequantisers match hand-built blocks, but no benchmark numbers
-  from a real checkpoint are claimed here. `scripts/fetch_model.sh` pulls a
-  TinyLlama to try first.
 
 ## License
 
