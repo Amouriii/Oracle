@@ -111,13 +111,23 @@ heartbeat_port = $((BASE_PORT + 4))
 ram_budget_gb = 8
 TOML
 
+echo "== generating ephemeral TLS 1.3 mTLS certs =="
+PKI_DIR="${WORK}/pki"
+"${BUILD}/oracle-engine-master" --generate-certs "${PKI_DIR}" > "${WORK}/pki.env"
+# shellcheck disable=SC1090
+source "${WORK}/pki.env"
+ok "generated Ed25519 CA (pin ${ca_fingerprint:0:12}...)"
+
 echo
-echo "== starting a two-node mesh =="
-"${BUILD}/oracle-engine-worker" --config "${WORK}/mesh.toml" --id 1 > "${WORK}/worker.log" 2>&1 &
+echo "== starting a two-node mesh (TLS 1.3 mTLS) =="
+"${BUILD}/oracle-engine-worker" --config "${WORK}/mesh.toml" --id 1 \
+  --tls-ca "${ca_cert}" --tls-cert "${node1_cert}" --tls-key "${node1_key}" \
+  --tls-pin "${ca_fingerprint}" > "${WORK}/worker.log" 2>&1 &
 PIDS+=($!)
 sleep 1
 "${BUILD}/oracle-engine-master" --config "${WORK}/mesh.toml" --id 0 --api-key "${KEY}" \
-  > "${WORK}/master.log" 2>&1 &
+  --tls-ca "${ca_cert}" --tls-cert "${node0_cert}" --tls-key "${node0_key}" \
+  --tls-pin "${ca_fingerprint}" > "${WORK}/master.log" 2>&1 &
 PIDS+=($!)
 
 for _ in $(seq 1 80); do
@@ -227,7 +237,8 @@ echo "${REFUSED}" | grep -q 'no healthy worker' \
 ok "requests refused with a clear reason while degraded"
 
 "${BUILD}/oracle-engine-worker" --config "${WORK}/mesh.toml" --id 1 \
-  > "${WORK}/worker2.log" 2>&1 &
+  --tls-ca "${ca_cert}" --tls-cert "${node1_cert}" --tls-key "${node1_key}" \
+  --tls-pin "${ca_fingerprint}" > "${WORK}/worker2.log" 2>&1 &
 PIDS+=($!)
 for _ in $(seq 1 120); do
   sleep 0.25

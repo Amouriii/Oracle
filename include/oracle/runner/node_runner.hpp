@@ -17,8 +17,10 @@ struct KvCache {
   std::vector<std::byte> v;
   uint32_t seq_len{0};
 
+  ~KvCache();
   Status allocate(const KvLayout& l);
   void reset();
+  void zeroize() noexcept;
 };
 
 class NodeRunner {

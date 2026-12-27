@@ -72,6 +72,15 @@ endif()
 
 find_package(Threads REQUIRED)
 
+if(APPLE AND NOT DEFINED OPENSSL_ROOT_DIR AND NOT DEFINED ENV{OPENSSL_ROOT_DIR})
+  if(EXISTS "/opt/homebrew/opt/openssl@3/include/openssl/ssl.h")
+    set(OPENSSL_ROOT_DIR "/opt/homebrew/opt/openssl@3")
+  elseif(EXISTS "/usr/local/opt/openssl@3/include/openssl/ssl.h")
+    set(OPENSSL_ROOT_DIR "/usr/local/opt/openssl@3")
+  endif()
+endif()
+find_package(OpenSSL 3 REQUIRED)
+
 set(ORACLE_PLATFORM_LIBS Threads::Threads)
 if(NOT APPLE AND UNIX)
   list(APPEND ORACLE_PLATFORM_LIBS rt)
@@ -107,10 +116,11 @@ add_library(oracle_tb3
   src/tb3-transport/protocol.cpp
   src/tb3-transport/ring_buffer.cpp
   src/tb3-transport/socket_transport.cpp
+  src/security/tls.cpp
 )
 target_include_directories(oracle_tb3 PUBLIC include)
 target_compile_features(oracle_tb3 PUBLIC cxx_std_20)
-target_link_libraries(oracle_tb3 PUBLIC ${ORACLE_PLATFORM_LIBS} PRIVATE oracle_warnings)
+target_link_libraries(oracle_tb3 PUBLIC ${ORACLE_PLATFORM_LIBS} OpenSSL::SSL OpenSSL::Crypto PRIVATE oracle_warnings)
 
 # ----------------------------------------------------------------- shard ------
 add_library(oracle_shard
@@ -202,7 +212,7 @@ target_link_libraries(oracle-model-info PRIVATE oracle_runner oracle_warnings)
 # ----------------------------------------------------------------- tests ------
 if(ORACLE_BUILD_TESTS)
   enable_testing()
-  foreach(t ring_buffer protocol shard_plan pipeline_tiny transport_tcp gguf quant tokenizer
+  foreach(t ring_buffer protocol shard_plan pipeline_tiny transport_tcp tls_mtls gguf quant tokenizer
             security scheduler json)
     add_executable(test_${t} tests/test_${t}.cpp)
     target_include_directories(test_${t} PRIVATE tests)
@@ -214,6 +224,7 @@ if(ORACLE_BUILD_TESTS)
   target_link_libraries(test_shard_plan PRIVATE oracle_shard oracle_warnings)
   target_link_libraries(test_pipeline_tiny PRIVATE oracle_orch oracle_warnings)
   target_link_libraries(test_transport_tcp PRIVATE oracle_tb3 oracle_warnings)
+  target_link_libraries(test_tls_mtls PRIVATE oracle_runner oracle_warnings)
   target_link_libraries(test_gguf PRIVATE oracle_runner oracle_warnings)
   target_link_libraries(test_quant PRIVATE oracle_model oracle_warnings)
   target_link_libraries(test_tokenizer PRIVATE oracle_model oracle_warnings)

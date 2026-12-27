@@ -2,6 +2,7 @@
 
 #include "oracle/compute/blas.hpp"
 #include "oracle/model/quant.hpp"
+#include "oracle/security/tls.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -524,6 +525,30 @@ Status GgufRunner::forward(std::span<const std::byte> in, KvCache& kv, Tensor* o
   scratch.resize(info_.n_embd, info_.n_ff, info_.n_heads * info_.head_dim,
                  info_.n_kv_heads * info_.head_dim);
   std::vector<float> result(hidden.size());
+  // Ensure intermediate activations and scratch buffers are wiped on exit or error.
+  struct ScrubGuard {
+    GgufScratch& s;
+    std::vector<float>& h;
+    std::vector<float>& r;
+    ~ScrubGuard() {
+      auto wipe = [](std::vector<float>& v) {
+        if (!v.empty()) {
+          security::secure_zero(v.data(), v.size() * sizeof(float));
+        }
+      };
+      wipe(s.x);
+      wipe(s.xb);
+      wipe(s.xb2);
+      wipe(s.q);
+      wipe(s.k);
+      wipe(s.v);
+      wipe(s.attn_out);
+      wipe(s.hb);
+      wipe(s.hb2);
+      wipe(h);
+      wipe(r);
+    }
+  } scrub{scratch, hidden, result};
   for (size_t t = 0; t < n_tokens; ++t) {
     auto st = forward_token(hidden.data() + t * static_cast<size_t>(n_embd),
                             result.data() + t * static_cast<size_t>(n_embd), kv, kv.seq_len, scratch);

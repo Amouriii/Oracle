@@ -5,6 +5,7 @@
 #include "oracle/model/gguf.hpp"
 #include "oracle/orch/pipeline_orchestrator.hpp"
 #include "oracle/security/api_keys.hpp"
+#include "oracle/security/tls.hpp"
 
 #include <atomic>
 #include <csignal>
@@ -59,6 +60,11 @@ void usage() {
       "  --no-auth            disable API-key authentication (development only)\n"
       "  --api-key SECRET     install a single API key named 'cli'\n"
       "  --generate-key       print a fresh random API key and exit\n"
+      "  --tls-ca PATH        CA certificate for inter-node TLS 1.3 mTLS\n"
+      "  --tls-cert PATH      node certificate for inter-node TLS 1.3 mTLS\n"
+      "  --tls-key PATH       node private key for inter-node TLS 1.3 mTLS\n"
+      "  --tls-pin SHA256     expected CA/peer certificate SHA-256 fingerprint\n"
+      "  --generate-certs DIR generate ephemeral Ed25519 mTLS PKI in DIR and exit\n"
       "  --help\n";
 }
 
@@ -94,6 +100,7 @@ int main(int argc, char** argv) {
   std::string runner = "auto";
   std::string model_override;
   std::string cli_key;
+  std::string tls_ca, tls_cert, tls_key, tls_pin;
   oracle::NodeId id = 0;
   bool have_id = false;
   bool single = false;
@@ -129,6 +136,30 @@ int main(int argc, char** argv) {
       no_auth = true;
     } else if (a == "--api-key") {
       cli_key = next("a secret");
+    } else if (a == "--tls-ca") {
+      tls_ca = next("a CA cert path");
+    } else if (a == "--tls-cert") {
+      tls_cert = next("a cert path");
+    } else if (a == "--tls-key") {
+      tls_key = next("a private key path");
+    } else if (a == "--tls-pin") {
+      tls_pin = next("a SHA-256 fingerprint");
+    } else if (a == "--generate-certs") {
+      const std::string dir = next("an output directory");
+      oracle::security::GeneratedPki pki;
+      const auto gst = oracle::security::generate_ephemeral_pki(
+          dir, {"node0", "node1", "node2"}, &pki);
+      if (!gst) {
+        std::cerr << "generate-certs: " << gst.message << "\n";
+        return 1;
+      }
+      std::cout << "ca_cert=" << pki.ca_cert_path << "\n"
+                << "ca_fingerprint=" << pki.ca_fingerprint_sha256 << "\n";
+      for (size_t k = 0; k < pki.cert_paths.size(); ++k) {
+        std::cout << "node" << k << "_cert=" << pki.cert_paths[k] << "\n"
+                  << "node" << k << "_key=" << pki.key_paths[k] << "\n";
+      }
+      return 0;
     } else if (a == "--generate-key") {
       const auto secret = oracle::security::ApiKeyStore::generate_secret();
       if (secret.empty()) {
@@ -156,6 +187,10 @@ int main(int argc, char** argv) {
   if (!model_override.empty()) {
     cfg.model.path = model_override;
   }
+  if (!tls_ca.empty()) cfg.security.tls_ca_cert = tls_ca;
+  if (!tls_cert.empty()) cfg.security.tls_cert = tls_cert;
+  if (!tls_key.empty()) cfg.security.tls_key = tls_key;
+  if (!tls_pin.empty()) cfg.security.tls_ca_fingerprint = tls_pin;
   if (single && !cfg.nodes.empty()) {
     cfg.nodes.resize(1);
     cfg.nodes[0].role = "master";

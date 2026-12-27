@@ -43,6 +43,11 @@ struct SecuritySettings {
   std::string model_manifest;
   bool verify_model_integrity{false};
   bool echo_security_log{false};
+  // Mandatory TLS 1.3 mTLS credentials for all inter-node links.
+  std::string tls_ca_cert;
+  std::string tls_cert;
+  std::string tls_key;
+  std::string tls_ca_fingerprint;
 };
 
 // Scheduler policy from the config file.

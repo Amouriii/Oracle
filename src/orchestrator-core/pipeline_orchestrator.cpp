@@ -231,6 +231,11 @@ Status PipelineOrchestrator::start_transport() {
   opt.heartbeat_interval_ms = cfg_.heartbeat_interval_ms;
   opt.mtu = cfg_.mtu;
   opt.local_payload_bytes = std::max<uint64_t>(cfg_.model.hidden_dim * 4ull, 8192ull * 2ull);
+  opt.tls.ca_cert_path = cfg_.security.tls_ca_cert;
+  opt.tls.cert_path = cfg_.security.tls_cert;
+  opt.tls.key_path = cfg_.security.tls_key;
+  opt.tls.ca_fingerprint_sha256 = cfg_.security.tls_ca_fingerprint;
+  tx_.set_tls_config(opt.tls);
   auto st = tx_.listen(opt);
   if (!st) {
     return st;
@@ -586,11 +591,21 @@ std::shared_ptr<KvCache> PipelineOrchestrator::kv_for(uint64_t seq_id, bool rese
 }
 
 void PipelineOrchestrator::drop_sequence(uint64_t seq_id) {
-  std::lock_guard<std::mutex> g(kv_mu_);
-  kv_.erase(seq_id);
-  const auto pos = std::find(kv_lru_.begin(), kv_lru_.end(), seq_id);
-  if (pos != kv_lru_.end()) {
-    kv_lru_.erase(pos);
+  std::shared_ptr<KvCache> doomed;
+  {
+    std::lock_guard<std::mutex> g(kv_mu_);
+    auto it = kv_.find(seq_id);
+    if (it != kv_.end()) {
+      doomed = std::move(it->second);
+      kv_.erase(it);
+    }
+    const auto pos = std::find(kv_lru_.begin(), kv_lru_.end(), seq_id);
+    if (pos != kv_lru_.end()) {
+      kv_lru_.erase(pos);
+    }
+  }
+  if (doomed) {
+    doomed->zeroize();
   }
 }
 
@@ -1020,6 +1035,7 @@ Status PipelineOrchestrator::run_worker_loop() {
 
     Tensor out;
     st = local_forward(in, *kv, &out, last);
+    in.zeroize();
     if (!st) {
       security_.audit().warn("worker", "seq-" + std::to_string(in.header.seq_id),
                              "forward failed: " + st.message);
@@ -1029,6 +1045,7 @@ Status PipelineOrchestrator::run_worker_loop() {
     out.header.token_id = in.header.token_id;
     const NodeId dest = last ? reply_to : next;
     st = tx_.send_tensor(dest, out);
+    out.zeroize();
     if (!st) {
       security_.audit().warn("worker", "node-" + std::to_string(dest), "send failed: " + st.message);
       registry_.mark_dead(dest, st.message);

@@ -11,6 +11,7 @@
 // A local hop (two Oracle processes on the same machine) can bypass the socket
 // entirely through a POSIX shared-memory SPSC ring.
 
+#include "oracle/security/tls.hpp"
 #include "oracle/tb3/ring_buffer.hpp"
 #include "oracle/types.hpp"
 
@@ -47,6 +48,8 @@ struct TransportOptions {
   int recv_buffer_bytes{4 << 20};
   // Refuse a frame whose declared payload exceeds this, before allocating.
   uint64_t max_payload_bytes{1ull << 30};
+  // Mandatory TLS 1.3 mTLS credentials (zero plaintext fallback).
+  security::TlsConfig tls{};
 };
 
 // What a joining node presents to the master.
@@ -130,6 +133,7 @@ class TB3SocketTransport {
   void set_recv_handler(RecvHandler h);
   void set_auth_handler(AuthHandler h);
   void set_handshake(Handshake h);
+  void set_tls_config(security::TlsConfig tls);
 
   [[nodiscard]] bool listening() const noexcept { return listen_fd_ >= 0; }
   [[nodiscard]] bool connected(NodeId peer) const;
@@ -143,10 +147,14 @@ class TB3SocketTransport {
   struct Conn {
     NodeId peer{0};
     std::atomic<int> fd{-1};
+    SSL* ssl{nullptr};
     std::string host;
     uint16_t port{0};
     std::mutex send_mu;
     std::mutex recv_mu;
+    // OpenSSL SSL* objects must not be accessed concurrently from two threads.
+    // Lock order is always send_mu/recv_mu -> ssl_mu, never held across poll().
+    std::mutex ssl_mu;
     // Handshake acks are deposited here rather than returned to whichever
     // thread happened to be reading, so a reconnect cannot lose its ack to the
     // router loop that is already draining this connection.
@@ -166,14 +174,20 @@ class TB3SocketTransport {
   };
 
   std::shared_ptr<Conn> find(NodeId peer) const;
-  std::shared_ptr<Conn> adopt(NodeId peer, int fd, std::string host, uint16_t port);
+  std::shared_ptr<Conn> adopt(NodeId peer, int fd, SSL* ssl, std::string host, uint16_t port);
   void close_conn(const std::shared_ptr<Conn>& c);
+  Status ensure_client_tls();
+  Status tls_handshake(SSL* ssl, int fd, bool is_server, int timeout_ms);
   Status send_fd(Conn& c, const TensorHeader& hdr, std::span<const std::byte> payload);
   Status recv_fd(Conn& c, Tensor* out, int timeout_ms);
   void tune_socket(int fd) const;
   void hb_loop();
 
   TransportOptions opt_{};
+  security::TlsConfig tls_cfg_{};
+  security::TlsContext server_tls_;
+  security::TlsContext client_tls_;
+  mutable std::mutex tls_mu_;
   int listen_fd_{-1};
   int hb_fd_{-1};
   std::atomic<bool> running_{false};

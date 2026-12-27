@@ -51,6 +51,10 @@ void usage() {
       "  --model PATH    GGUF file, overriding [model] path\n"
       "  --runner KIND   auto | gguf | llamacpp | accelerate | metal\n"
       "  --threads N     compute threads\n"
+      "  --tls-ca PATH   CA certificate for inter-node TLS 1.3 mTLS\n"
+      "  --tls-cert PATH node certificate for inter-node TLS 1.3 mTLS\n"
+      "  --tls-key PATH  node private key for inter-node TLS 1.3 mTLS\n"
+      "  --tls-pin HEX   expected CA/peer certificate SHA-256 fingerprint\n"
       "  --help\n";
 }
 
@@ -60,6 +64,7 @@ int main(int argc, char** argv) {
   std::string cfg_path = "configs/cluster.toml";
   std::string runner = "auto";
   std::string model_override;
+  std::string tls_ca, tls_cert, tls_key, tls_pin;
   oracle::NodeId id = 1;
   bool have_id = false;
   int threads = 0;
@@ -84,6 +89,14 @@ int main(int argc, char** argv) {
       runner = next("a runner kind");
     } else if (a == "--threads") {
       threads = std::stoi(next("a thread count"));
+    } else if (a == "--tls-ca") {
+      tls_ca = next("a CA cert path");
+    } else if (a == "--tls-cert") {
+      tls_cert = next("a cert path");
+    } else if (a == "--tls-key") {
+      tls_key = next("a private key path");
+    } else if (a == "--tls-pin") {
+      tls_pin = next("a SHA-256 fingerprint");
     } else if (a == "--help" || a == "-h") {
       usage();
       return 0;
@@ -107,6 +120,10 @@ int main(int argc, char** argv) {
   if (!model_override.empty()) {
     cfg.model.path = model_override;
   }
+  if (!tls_ca.empty()) cfg.security.tls_ca_cert = tls_ca;
+  if (!tls_cert.empty()) cfg.security.tls_cert = tls_cert;
+  if (!tls_key.empty()) cfg.security.tls_key = tls_key;
+  if (!tls_pin.empty()) cfg.security.tls_ca_fingerprint = tls_pin;
   if (threads > 0) {
     oracle::compute::set_thread_count(threads);
   } else if (cfg.server.compute_threads > 0) {

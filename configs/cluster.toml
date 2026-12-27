@@ -59,6 +59,12 @@ ban_seconds = 300
 audit_log = "oracle-security.log"
 # model_manifest = "configs/models.sha256"
 verify_model_integrity = false
+# Mandatory TLS 1.3 mTLS credentials for all inter-node links (no plaintext fallback).
+# Generate ephemeral certs with:  oracle-engine-master --generate-certs certs/
+# tls_ca_cert = "certs/ca.crt"
+# tls_cert = "certs/node0.crt"
+# tls_key = "certs/node0.key"
+# tls_ca_fingerprint = ""     # optional SHA-256 hex pin (64 hex chars)
 
 # The first node is the master: it owns the embedding, the first layers, the
 # HTTP surface and the scheduler.  The last node owns the output head.

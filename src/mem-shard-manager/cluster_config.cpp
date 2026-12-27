@@ -180,6 +180,14 @@ Status load_cluster_toml(const std::string& path, ClusterConfig* out) {
         cfg.security.verify_model_integrity = parse_bool(val, cfg.security.verify_model_integrity);
       } else if (key == "echo_security_log") {
         cfg.security.echo_security_log = parse_bool(val, cfg.security.echo_security_log);
+      } else if (key == "tls_ca_cert") {
+        cfg.security.tls_ca_cert = val;
+      } else if (key == "tls_cert") {
+        cfg.security.tls_cert = val;
+      } else if (key == "tls_key") {
+        cfg.security.tls_key = val;
+      } else if (key == "tls_ca_fingerprint") {
+        cfg.security.tls_ca_fingerprint = val;
       }
     } else if (section == "model") {
       if (key == "name") {

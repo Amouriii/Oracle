@@ -1,5 +1,6 @@
 #include "oracle/compute/blas.hpp"
 #include "oracle/runner/node_runner.hpp"
+#include "oracle/security/tls.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -65,11 +66,19 @@ Status KvCache::allocate(const KvLayout& l) {
   return Status::OK();
 }
 
-void KvCache::reset() {
+KvCache::~KvCache() { zeroize(); }
+
+void KvCache::zeroize() noexcept {
   seq_len = 0;
-  std::fill(k.begin(), k.end(), std::byte{0});
-  std::fill(v.begin(), v.end(), std::byte{0});
+  if (!k.empty()) {
+    security::secure_zero(k.data(), k.size());
+  }
+  if (!v.empty()) {
+    security::secure_zero(v.data(), v.size());
+  }
 }
+
+void KvCache::reset() { zeroize(); }
 
 Status AccelerateRunner::load_layers(const ModelMeta& model, LayerRange layers, std::string_view) {
   model_ = model;

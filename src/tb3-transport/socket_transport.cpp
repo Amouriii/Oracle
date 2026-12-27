@@ -9,6 +9,8 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <poll.h>
 #include <sstream>
 #include <sys/socket.h>
@@ -140,6 +142,62 @@ void TB3SocketTransport::set_handshake(Handshake h) {
   hello_ = std::move(h);
 }
 
+void TB3SocketTransport::set_tls_config(security::TlsConfig tls) {
+  std::lock_guard<std::mutex> g(tls_mu_);
+  tls_cfg_ = std::move(tls);
+  opt_.tls = tls_cfg_;
+  client_tls_ = security::TlsContext{};
+  server_tls_ = security::TlsContext{};
+}
+
+Status TB3SocketTransport::ensure_client_tls() {
+  std::lock_guard<std::mutex> g(tls_mu_);
+  if (client_tls_) {
+    return Status::OK();
+  }
+  const security::TlsConfig& cfg = tls_cfg_.complete() ? tls_cfg_ : opt_.tls;
+  return security::TlsContext::create_client(cfg, &client_tls_);
+}
+
+Status TB3SocketTransport::tls_handshake(SSL* ssl, int fd, bool is_server, int timeout_ms) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    ERR_clear_error();
+    const int rc = is_server ? SSL_accept(ssl) : SSL_connect(ssl);
+    if (rc == 1) {
+      break;
+    }
+    const int err = SSL_get_error(ssl, rc);
+    if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+      char buf[256]{};
+      const unsigned long e = ERR_get_error();
+      if (e != 0) {
+        ERR_error_string_n(e, buf, sizeof(buf));
+      }
+      return Status::fail(Errc::protocol,
+                          std::string("TLS 1.3 handshake failed: ") +
+                              (buf[0] ? buf : "peer rejected or protocol mismatch"));
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return Status::fail(Errc::timeout, "TLS 1.3 handshake timeout");
+    }
+    const int left = static_cast<int>(
+        std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+    const short ev = (err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
+    if (!wait_fd(fd, ev, left)) {
+      return Status::fail(Errc::timeout, "TLS 1.3 handshake timeout");
+    }
+  }
+  std::string pin;
+  {
+    std::lock_guard<std::mutex> g(tls_mu_);
+    pin = tls_cfg_.ca_fingerprint_sha256.empty() ? opt_.tls.ca_fingerprint_sha256
+                                                 : tls_cfg_.ca_fingerprint_sha256;
+  }
+  return security::verify_peer_pin(ssl, pin);
+}
+
 void TB3SocketTransport::set_heartbeat_payload(std::string payload) {
   std::lock_guard<std::mutex> g(hb_mu_);
   hb_payload_ = std::move(payload);
@@ -153,7 +211,11 @@ void TB3SocketTransport::close_conn(const std::shared_ptr<Conn>& c) {
   if (fd_peek >= 0) {
     ::shutdown(fd_peek, SHUT_RDWR);
   }
-  std::scoped_lock lk(c->send_mu, c->recv_mu);
+  std::scoped_lock lk(c->send_mu, c->recv_mu, c->ssl_mu);
+  if (c->ssl) {
+    SSL_free(c->ssl);
+    c->ssl = nullptr;
+  }
   const int old = c->fd.exchange(-1, std::memory_order_acq_rel);
   if (old >= 0) {
     ::close(old);
@@ -210,11 +272,12 @@ std::shared_ptr<TB3SocketTransport::Conn> TB3SocketTransport::find(NodeId peer) 
   return it == conns_.end() ? nullptr : it->second;
 }
 
-std::shared_ptr<TB3SocketTransport::Conn> TB3SocketTransport::adopt(NodeId peer, int fd,
+std::shared_ptr<TB3SocketTransport::Conn> TB3SocketTransport::adopt(NodeId peer, int fd, SSL* ssl,
                                                                     std::string host, uint16_t port) {
   auto c = std::make_shared<Conn>();
   c->peer = peer;
-  c->fd = fd;
+  c->fd.store(fd, std::memory_order_release);
+  c->ssl = ssl;
   c->host = std::move(host);
   c->port = port;
 
@@ -255,11 +318,27 @@ void TB3SocketTransport::tune_socket(int fd) const {
   const int keep = 1;
   setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keep, sizeof(keep));
 #endif
+#ifdef SO_NOSIGPIPE
+  const int nosig = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
   set_nonblock(fd);
 }
 
 Status TB3SocketTransport::listen(const TransportOptions& opt) {
-  opt_ = opt;
+  {
+    std::lock_guard<std::mutex> g(tls_mu_);
+    opt_ = opt;
+    if (opt_.tls.complete()) {
+      tls_cfg_ = opt_.tls;
+    } else if (tls_cfg_.complete()) {
+      opt_.tls = tls_cfg_;
+    }
+    auto tst = security::TlsContext::create_server(opt_.tls, &server_tls_);
+    if (!tst) {
+      return tst;
+    }
+  }
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     return io_err("socket");
@@ -302,6 +381,10 @@ Status TB3SocketTransport::listen(const TransportOptions& opt) {
 }
 
 Status TB3SocketTransport::connect(NodeId peer, const std::string& host, uint16_t port) {
+  auto tst = ensure_client_tls();
+  if (!tst) {
+    return tst;
+  }
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     return io_err("socket");
@@ -319,7 +402,24 @@ Status TB3SocketTransport::connect(NodeId peer, const std::string& host, uint16_
     return st;
   }
   tune_socket(fd);
-  adopt(peer, fd, host, port);
+
+  SSL* ssl = nullptr;
+  {
+    std::lock_guard<std::mutex> g(tls_mu_);
+    ssl = SSL_new(client_tls_.get());
+  }
+  if (!ssl) {
+    ::close(fd);
+    return Status::fail(Errc::oom, "SSL_new failed");
+  }
+  SSL_set_fd(ssl, fd);
+  auto hst = tls_handshake(ssl, fd, false, opt_.send_timeout_ms > 0 ? opt_.send_timeout_ms : 5000);
+  if (!hst) {
+    SSL_free(ssl);
+    ::close(fd);
+    return hst;
+  }
+  adopt(peer, fd, ssl, host, port);
   return Status::OK();
 }
 
@@ -359,9 +459,25 @@ Status TB3SocketTransport::accept_one(NodeId expected_peer, int timeout_ms) {
     return io_err("accept");
   }
   tune_socket(cfd);
+  SSL* ssl = nullptr;
+  {
+    std::lock_guard<std::mutex> g(tls_mu_);
+    ssl = server_tls_ ? SSL_new(server_tls_.get()) : nullptr;
+  }
+  if (!ssl) {
+    ::close(cfd);
+    return Status::fail(Errc::protocol, "TLS server context unavailable");
+  }
+  SSL_set_fd(ssl, cfd);
+  auto hst = tls_handshake(ssl, cfd, true, timeout_ms > 0 ? timeout_ms : 5000);
+  if (!hst) {
+    SSL_free(ssl);
+    ::close(cfd);
+    return hst;
+  }
   char ip[INET_ADDRSTRLEN]{};
   inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
-  adopt(expected_peer, cfd, ip, ntohs(peer.sin_port));
+  adopt(expected_peer, cfd, ssl, ip, ntohs(peer.sin_port));
   return Status::OK();
 }
 
@@ -379,6 +495,22 @@ Status TB3SocketTransport::accept_registration(int timeout_ms, Handshake* out) {
     return io_err("accept");
   }
   tune_socket(cfd);
+  SSL* ssl = nullptr;
+  {
+    std::lock_guard<std::mutex> g(tls_mu_);
+    ssl = server_tls_ ? SSL_new(server_tls_.get()) : nullptr;
+  }
+  if (!ssl) {
+    ::close(cfd);
+    return Status::fail(Errc::protocol, "TLS server context unavailable");
+  }
+  SSL_set_fd(ssl, cfd);
+  auto hst = tls_handshake(ssl, cfd, true, timeout_ms > 0 ? timeout_ms : 5000);
+  if (!hst) {
+    SSL_free(ssl);
+    ::close(cfd);
+    return hst;
+  }
   char ip[INET_ADDRSTRLEN]{};
   inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
 
@@ -386,15 +518,18 @@ Status TB3SocketTransport::accept_registration(int timeout_ms, Handshake* out) {
   // never registered under a node id it has not proved it owns.
   Conn tmp;
   tmp.fd.store(cfd, std::memory_order_release);
+  tmp.ssl = ssl;
   tmp.host = ip;
   tmp.port = ntohs(peer.sin_port);
   Tensor frame;
   auto st = recv_fd(tmp, &frame, timeout_ms > 0 ? timeout_ms : 5000);
   if (!st) {
+    SSL_free(ssl);
     ::close(cfd);
     return st;
   }
   if ((frame.header.flags & kFlagControl) == 0) {
+    SSL_free(ssl);
     ::close(cfd);
     return Status::fail(Errc::protocol, "first frame from a joining node was not a handshake");
   }
@@ -402,6 +537,7 @@ Status TB3SocketTransport::accept_registration(int timeout_ms, Handshake* out) {
   st = Handshake::decode(
       std::string_view(reinterpret_cast<const char*>(frame.payload.data()), frame.payload.size()), &h);
   if (!st) {
+    SSL_free(ssl);
     ::close(cfd);
     return st;
   }
@@ -426,11 +562,13 @@ Status TB3SocketTransport::accept_registration(int timeout_ms, Handshake* out) {
   (void)send_fd(tmp, ack, payload);
 
   if (!ok) {
+    SSL_free(ssl);
     ::close(cfd);
     return Status::fail(Errc::invalid_argument, "registration refused: " + reason);
   }
+  tmp.ssl = nullptr;
   tmp.fd.store(-1, std::memory_order_release);  // ownership moves to the registry below
-  adopt(h.node_id, cfd, ip, ntohs(peer.sin_port));
+  adopt(h.node_id, cfd, ssl, ip, ntohs(peer.sin_port));
   if (out) {
     *out = h;
   }
@@ -509,8 +647,8 @@ Status TB3SocketTransport::register_with(NodeId peer, const Handshake& hello, in
 
 Status TB3SocketTransport::send_fd(Conn& c, const TensorHeader& hdr, std::span<const std::byte> payload) {
   const int fd = c.fd.load(std::memory_order_acquire);
-  if (fd < 0) {
-    return Status::fail(Errc::disconnected, "no connection");
+  if (fd < 0 || !c.ssl) {
+    return Status::fail(Errc::disconnected, "no TLS connection");
   }
   if (payload.size() != hdr.nbytes) {
     return Status::fail(Errc::invalid_argument, "nbytes != payload size");
@@ -521,46 +659,75 @@ Status TB3SocketTransport::send_fd(Conn& c, const TensorHeader& hdr, std::span<c
     return st;
   }
   const auto t0 = std::chrono::steady_clock::now();
-  iovec iov[2];
-  iov[0].iov_base = hbuf;
-  iov[0].iov_len = sizeof(TensorHeader);
-  iov[1].iov_base = const_cast<std::byte*>(payload.data());
-  iov[1].iov_len = payload.size();
-  const int nvec = payload.empty() ? 1 : 2;
+  const auto deadline = t0 + std::chrono::milliseconds(opt_.send_timeout_ms > 0 ? opt_.send_timeout_ms : 5000);
   const size_t total = sizeof(TensorHeader) + payload.size();
-  size_t sent = 0;
-  while (sent < total) {
-    // Rebuild the iovec from the current offset: writev is free to make partial
-    // progress, and header + body must go out as one contiguous byte stream.
-    iovec cur[2];
-    int nv = 0;
-    size_t skip = sent;
-    for (int i = 0; i < nvec; ++i) {
-      if (skip >= iov[i].iov_len) {
-        skip -= iov[i].iov_len;
-        continue;
-      }
-      cur[nv].iov_base = static_cast<uint8_t*>(iov[i].iov_base) + skip;
-      cur[nv].iov_len = iov[i].iov_len - skip;
-      skip = 0;
-      ++nv;
-    }
-    const ssize_t w = writev(fd, cur, nv);
-    if (w < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        if (!wait_fd(fd, POLLOUT, opt_.send_timeout_ms)) {
+
+  auto ssl_write_exact = [&](const std::byte* data, size_t n) -> Status {
+    size_t sent = 0;
+    while (sent < n) {
+      int w = 0;
+      int err = SSL_ERROR_NONE;
+      {
+        std::lock_guard<std::mutex> slk(c.ssl_mu);
+        if (!c.ssl) {
           c.errors.fetch_add(1, std::memory_order_relaxed);
-          return Status::fail(Errc::timeout, "send timeout");
+          return Status::fail(Errc::disconnected, "no TLS connection");
+        }
+        ERR_clear_error();
+        const int chunk = static_cast<int>(std::min<size_t>(n - sent, 1u << 24));
+        w = SSL_write(c.ssl, data + sent, chunk);
+        if (w <= 0) {
+          err = SSL_get_error(c.ssl, w);
+        }
+      }
+      if (w > 0) {
+        sent += static_cast<size_t>(w);
+        continue;
+      }
+      if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          c.errors.fetch_add(1, std::memory_order_relaxed);
+          return Status::fail(Errc::timeout, "TLS send timeout");
+        }
+        const int left = static_cast<int>(std::max<int64_t>(
+            1, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+        if (!wait_fd(fd, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, left)) {
+          c.errors.fetch_add(1, std::memory_order_relaxed);
+          return Status::fail(Errc::timeout, "TLS send timeout");
         }
         continue;
       }
       c.errors.fetch_add(1, std::memory_order_relaxed);
-      return io_err("writev");
+      return Status::fail(Errc::disconnected, "TLS write failed");
     }
-    sent += static_cast<size_t>(w);
+    return Status::OK();
+  };
+
+  // Coalesce small frames (all decode-sized activations) into a single TLS record
+  // and immediately cleanse the temporary staging buffer afterwards.
+  if (total <= (64u << 10)) {
+    std::vector<std::byte> frame(total);
+    std::memcpy(frame.data(), hbuf, sizeof(TensorHeader));
+    if (!payload.empty()) {
+      std::memcpy(frame.data() + sizeof(TensorHeader), payload.data(), payload.size());
+    }
+    st = ssl_write_exact(frame.data(), total);
+    security::secure_zero(frame.data(), frame.size());
+    if (!st) {
+      return st;
+    }
+  } else {
+    st = ssl_write_exact(hbuf, sizeof(TensorHeader));
+    if (!st) {
+      return st;
+    }
+    if (!payload.empty()) {
+      st = ssl_write_exact(payload.data(), payload.size());
+      if (!st) {
+        return st;
+      }
+    }
   }
   c.bytes_sent.fetch_add(total, std::memory_order_relaxed);
   c.frames_sent.fetch_add(1, std::memory_order_relaxed);
@@ -573,8 +740,8 @@ Status TB3SocketTransport::recv_fd(Conn& c, Tensor* out, int timeout_ms) {
     return Status::fail(Errc::invalid_argument, "null out");
   }
   const int fd = c.fd.load(std::memory_order_acquire);
-  if (fd < 0) {
-    return Status::fail(Errc::disconnected, "no connection");
+  if (fd < 0 || !c.ssl) {
+    return Status::fail(Errc::disconnected, "no TLS connection");
   }
   const auto t0 = std::chrono::steady_clock::now();
   const auto deadline = t0 + std::chrono::milliseconds(timeout_ms);
@@ -583,25 +750,58 @@ Status TB3SocketTransport::recv_fd(Conn& c, Tensor* out, int timeout_ms) {
     auto* b = static_cast<uint8_t*>(dst);
     size_t off = 0;
     while (off < n) {
-      const auto now = std::chrono::steady_clock::now();
-      if (now >= deadline) {
-        return Status::fail(Errc::timeout, "read timeout");
+      // Check SSL_pending() before polling so already-decrypted TLS records
+      // never deadlock wait_fd().
+      int pending = 0;
+      {
+        std::lock_guard<std::mutex> slk(c.ssl_mu);
+        pending = c.ssl ? SSL_pending(c.ssl) : 0;
       }
-      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-      if (!wait_fd(fd, POLLIN, static_cast<int>(left))) {
-        return Status::fail(Errc::timeout, "read timeout");
-      }
-      const ssize_t r = ::read(fd, b + off, n - off);
-      if (r < 0) {
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-          continue;
+      if (pending == 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          return Status::fail(Errc::timeout, "read timeout");
         }
-        return io_err("read");
+        const int left = static_cast<int>(std::max<int64_t>(
+            1, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+        if (!wait_fd(fd, POLLIN, left)) {
+          return Status::fail(Errc::timeout, "read timeout");
+        }
       }
-      if (r == 0) {
-        return Status::fail(Errc::disconnected, "peer closed the connection");
+      int r = 0;
+      int err = SSL_ERROR_NONE;
+      {
+        std::lock_guard<std::mutex> slk(c.ssl_mu);
+        if (!c.ssl) {
+          return Status::fail(Errc::disconnected, "no TLS connection");
+        }
+        ERR_clear_error();
+        const int chunk = static_cast<int>(std::min<size_t>(n - off, 1u << 24));
+        r = SSL_read(c.ssl, b + off, chunk);
+        if (r <= 0) {
+          err = SSL_get_error(c.ssl, r);
+        }
       }
-      off += static_cast<size_t>(r);
+      if (r > 0) {
+        off += static_cast<size_t>(r);
+        continue;
+      }
+      if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          return Status::fail(Errc::timeout, "read timeout");
+        }
+        const int left = static_cast<int>(std::max<int64_t>(
+            1, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+        if (!wait_fd(fd, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, left)) {
+          return Status::fail(Errc::timeout, "read timeout");
+        }
+        continue;
+      }
+      if (err == SSL_ERROR_ZERO_RETURN || r == 0) {
+        return Status::fail(Errc::disconnected, "peer closed the TLS connection");
+      }
+      return Status::fail(Errc::disconnected, "TLS read failed");
     }
     return Status::OK();
   };
@@ -701,6 +901,25 @@ Status TB3SocketTransport::recv_any(NodeId* from, Tensor* out, int timeout_ms) {
     // Distinct from a peer closing on us: there is nothing to read from, but
     // no connection was just lost either.
     return Status::fail(Errc::not_found, "no connected peers");
+  }
+  // Service any connection that already has decrypted bytes buffered inside
+  // OpenSSL before falling back to poll().
+  for (const auto& c : live) {
+    std::unique_lock<std::mutex> lk(c->recv_mu, std::try_to_lock);
+    if (!lk.owns_lock()) {
+      continue;
+    }
+    int pending = 0;
+    {
+      std::lock_guard<std::mutex> slk(c->ssl_mu);
+      pending = c->ssl ? SSL_pending(c->ssl) : 0;
+    }
+    if (pending > 0) {
+      if (from) {
+        *from = c->peer;
+      }
+      return recv_fd(*c, out, timeout_ms);
+    }
   }
   std::vector<pollfd> pfds;
   pfds.reserve(live.size());

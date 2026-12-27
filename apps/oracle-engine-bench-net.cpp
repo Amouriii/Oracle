@@ -47,7 +47,11 @@ void usage() {
       "  --port P        transport port (default 9200)\n"
       "  --iters N       round trips per size (default 200)\n"
       "  --bytes N       benchmark this size only, instead of the default sweep\n"
-      "  --hidden N      hidden dimension used to label decode-sized frames\n";
+      "  --hidden N      hidden dimension used to label decode-sized frames\n"
+      "  --tls-ca PATH   CA certificate for mandatory TLS 1.3 mTLS\n"
+      "  --tls-cert PATH node certificate for mandatory TLS 1.3 mTLS\n"
+      "  --tls-key PATH  node private key for mandatory TLS 1.3 mTLS\n"
+      "  --tls-pin HEX   expected CA/peer certificate SHA-256 fingerprint\n";
 }
 
 struct SizeResult {
@@ -68,6 +72,7 @@ int main(int argc, char** argv) {
   int iters = 200;
   uint32_t only_bytes = 0;
   uint32_t hidden = 8192;
+  oracle::security::TlsConfig tls;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -83,6 +88,14 @@ int main(int argc, char** argv) {
       only_bytes = static_cast<uint32_t>(std::stoul(argv[++i]));
     } else if (a == "--hidden" && i + 1 < argc) {
       hidden = static_cast<uint32_t>(std::stoul(argv[++i]));
+    } else if (a == "--tls-ca" && i + 1 < argc) {
+      tls.ca_cert_path = argv[++i];
+    } else if (a == "--tls-cert" && i + 1 < argc) {
+      tls.cert_path = argv[++i];
+    } else if (a == "--tls-key" && i + 1 < argc) {
+      tls.key_path = argv[++i];
+    } else if (a == "--tls-pin" && i + 1 < argc) {
+      tls.ca_fingerprint_sha256 = argv[++i];
     } else if (a == "--help" || a == "-h") {
       usage();
       return 0;
@@ -105,6 +118,8 @@ int main(int argc, char** argv) {
   opt.max_payload_bytes = 64ull << 20;
   opt.send_timeout_ms = 30000;
   opt.recv_timeout_ms = 30000;
+  opt.tls = tls;
+  tx.set_tls_config(tls);
 
   if (server) {
     auto st = tx.listen(opt);

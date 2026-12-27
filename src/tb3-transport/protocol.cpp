@@ -1,4 +1,5 @@
 #include "oracle/types.hpp"
+#include "oracle/security/tls.hpp"
 
 #include <array>
 
@@ -58,6 +59,15 @@ Status decode_header(std::span<const std::byte> in, TensorHeader* out) {
   }
   *out = hdr;
   return Status::OK();
+}
+
+void Tensor::zeroize() noexcept {
+  if (!payload.empty()) {
+    security::secure_zero(payload.data(), payload.size());
+  }
+  payload.clear();
+  header.nbytes = 0;
+  header.checksum = 0;
 }
 
 uint64_t tensor_nbytes_from_shape(DType dtype, uint32_t rank, const uint32_t shape[8]) {

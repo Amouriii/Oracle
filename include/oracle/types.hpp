@@ -149,6 +149,7 @@ struct Tensor {
 
   [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return payload; }
   [[nodiscard]] std::span<std::byte> bytes() noexcept { return payload; }
+  void zeroize() noexcept;
 };
 
 struct LayerRange {
