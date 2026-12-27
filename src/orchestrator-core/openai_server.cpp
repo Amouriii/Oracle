@@ -20,15 +20,62 @@
 #endif
 #include "httplib.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <sstream>
 
 namespace oracle {
 namespace {
 
 using json::escape;
+
+std::string to_lower_ascii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    out.push_back(static_cast<char>(std::tolower(c)));
+  }
+  return out;
+}
+
+int trust_tier_rank(std::string_view tier) {
+  if (tier == "standard") return 0;
+  if (tier == "trusted") return 1;
+  if (tier == "attested") return 2;
+  return -1;
+}
+
+std::string format_credits(double v) {
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(4) << v;
+  std::string s = os.str();
+  while (s.size() > 1 && s.back() == '0') {
+    s.pop_back();
+  }
+  if (!s.empty() && s.back() == '.') {
+    s.pop_back();
+  }
+  return s.empty() ? "0" : s;
+}
+
+struct ModelTierInfo {
+  const char* label;
+  economy::ModelTier billing;
+};
+
+ModelTierInfo resolve_model_tier(std::string_view requested_model) {
+  if (requested_model == "oracle-fast") {
+    return {"fast", economy::ModelTier::Small};
+  }
+  if (requested_model == "oracle-think") {
+    return {"think", economy::ModelTier::Large};
+  }
+  return {"auto", economy::ModelTier::Large};
+}
 
 std::string client_ip(const httplib::Request& req) {
   // Trust a proxy header only for the left-most hop, and only as a label: it
@@ -356,6 +403,47 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
     res.set_content(gate.status_json(), "application/json");
   });
 
+  svr.Get("/v1/credits", [&orch, &gate](const httplib::Request& req, httplib::Response& res) {
+    security::RequestIdentity id;
+    if (gate.config().require_api_key) {
+      if (!apply_decision(gate.authenticate(req.get_header_value("Authorization"), client_ip(req), false,
+                                            &id),
+                          res)) {
+        return;
+      }
+    }
+    const std::string member_id = id.key_id.empty() ? "anonymous" : id.key_id;
+    (void)orch.ledger().grant_verified_join(member_id);
+    const auto pol = orch.ledger().config();
+    std::ostringstream os;
+    os << "{\"account\":" << orch.ledger().to_json(member_id)
+       << ",\"balance\":" << format_credits(orch.ledger().balance(member_id))
+       << ",\"quarantined\":" << (orch.ledger().is_quarantined(member_id) ? "true" : "false")
+       << ",\"policy\":{\"small_multiplier\":" << pol.small_multiplier
+       << ",\"large_multiplier\":" << pol.large_multiplier
+       << ",\"prefill_discount\":" << pol.prefill_discount
+       << ",\"starter_grant\":" << pol.starter_grant
+       << ",\"work_credits_per_layer_token\":" << pol.work_credits_per_layer_token
+       << ",\"standby_credits_per_minute\":" << pol.standby_credits_per_minute
+       << ",\"enforce_balance\":" << (pol.enforce_balance ? "true" : "false") << "}}";
+    res.set_content(os.str(), "application/json");
+  });
+
+  svr.Get("/v1/nodes", [&orch, &gate](const httplib::Request& req, httplib::Response& res) {
+    security::RequestIdentity id;
+    if (gate.config().require_api_key) {
+      if (!apply_decision(gate.authenticate(req.get_header_value("Authorization"), client_ip(req), false,
+                                            &id),
+                          res)) {
+        return;
+      }
+    }
+    std::ostringstream os;
+    os << "{\"local_backend\":" << orch.backends().to_json()
+       << ",\"nodes\":" << orch.registry().to_json() << "}";
+    res.set_content(os.str(), "application/json");
+  });
+
   // ---- generation --------------------------------------------------------
   auto handle = [&orch, &gate](const httplib::Request& req, httplib::Response& res, bool chat) {
     const std::string ip = client_ip(req);
@@ -366,6 +454,45 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
     if (!apply_decision(gate.check_request(id, req.path, req.body.size()), res)) {
       return;
     }
+
+    const std::string trust_hdr = to_lower_ascii(req.get_header_value("X-Oracle-Trust-Tier"));
+    const std::string required_trust = trust_hdr.empty() ? "standard" : trust_hdr;
+    const int required_rank = trust_tier_rank(required_trust);
+    if (required_rank < 0) {
+      send_error(res, 400,
+                 "invalid X-Oracle-Trust-Tier '" + required_trust +
+                     "' (allowed: standard, trusted, attested)",
+                 "invalid_request_error", "invalid_trust_tier");
+      return;
+    }
+    if (required_rank > 0) {
+      const auto nodes = orch.registry().snapshot();
+      bool all_eligible = !orch.dag().empty();
+      for (const auto& stage : orch.dag()) {
+        bool matched = false;
+        for (const auto& w : nodes) {
+          if (w.id == stage.id && w.healthy() && !w.quarantined &&
+              trust_tier_rank(w.trust_tier) >= required_rank) {
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          all_eligible = false;
+          break;
+        }
+      }
+      if (!all_eligible) {
+        send_error(res, 503,
+                   "no eligible healthy nodes satisfy trust tier '" + required_trust + "'",
+                   "server_error", "trust_tier_unavailable");
+        return;
+      }
+    }
+
+    const std::string include_meta_hdr =
+        to_lower_ascii(req.get_header_value("X-Oracle-Include-Metadata"));
+    const bool include_metadata = (include_meta_hdr == "true" || include_meta_hdr == "1");
 
     ParsedChat parsed;
     auto st = parse_request(req.body, chat, &parsed);
@@ -380,7 +507,28 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
       send_error(res, 400, st.message, "invalid_request_error", "invalid_request");
       return;
     }
-    if (!parsed.gen.model.empty() && parsed.gen.model != orch.model_name()) {
+
+    const std::string member_id = id.key_id.empty() ? "anonymous" : id.key_id;
+    (void)orch.ledger().grant_verified_join(member_id);
+    if (orch.ledger().is_quarantined(member_id)) {
+      send_error(res, 403, "member account is quarantined", "authentication_error",
+                 "account_quarantined");
+      return;
+    }
+    const ModelTierInfo tier = resolve_model_tier(parsed.gen.model);
+    if (orch.ledger().config().enforce_balance) {
+      const uint32_t est_prompt = static_cast<uint32_t>(parsed.prompt_chars / 4);
+      const double est_cost = orch.ledger().estimate_cost(est_prompt, parsed.gen.max_tokens, tier.billing);
+      if (!orch.ledger().can_afford(member_id, est_cost)) {
+        send_error(res, 402, "insufficient credits for this request", "invalid_request_error",
+                   "insufficient_credits");
+        return;
+      }
+    }
+
+    if (!parsed.gen.model.empty() && parsed.gen.model != orch.model_name() &&
+        parsed.gen.model != "oracle-auto" && parsed.gen.model != "oracle-think" &&
+        parsed.gen.model != "oracle-fast") {
       // Be permissive: clients often hard-code a model name.  Say which model
       // actually served the request in the response rather than refusing.
       gate.audit().info("request", id.key_id,
@@ -416,15 +564,19 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
       res.set_header("Cache-Control", "no-cache");
       res.set_header("Connection", "keep-alive");
       res.set_header("X-Oracle-Request-Id", admission.ticket().id);
+      res.set_header("X-Oracle-Model-Tier", tier.label);
+      res.set_header("X-Oracle-Credits-Charged", "0");
+      res.set_header("X-Oracle-Credits-Remaining", format_credits(orch.ledger().balance(member_id)));
       // The provider runs on the connection's own thread, so tokens are flushed
       // as they are produced and a disconnect stops generation promptly.
       auto shared_admission = std::make_shared<Admission>(std::move(admission));
       auto shared_lease = std::make_shared<security::ConcurrencyLimiter::Lease>(std::move(lease));
       auto gen = parsed.gen;
+      const auto billing_tier = tier.billing;
       res.set_content_provider(
           "text/event-stream",
-          [&orch, gen, completion_id, model_name, shared_admission, shared_lease, chat](
-              size_t, httplib::DataSink& sink) {
+          [&orch, gen, completion_id, model_name, shared_admission, shared_lease, chat, member_id,
+           billing_tier](size_t, httplib::DataSink& sink) {
             bool first = true;
             uint32_t emitted = 0;
             bool aborted = false;
@@ -460,6 +612,8 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
               write(chunk_json(completion_id, model_name, utf8.flush(),
                                result.finish_reason.empty() ? "stop" : result.finish_reason.c_str(),
                                first, chat));
+              (void)orch.ledger().charge(member_id, result.prompt_tokens, result.completion_tokens,
+                                         billing_tier);
               shared_admission->complete(result.completion_tokens);
             }
             const std::string done = "data: [DONE]\n\n";
@@ -483,6 +637,17 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
     }
     admission.complete(result.completion_tokens);
 
+    double charged = 0.0;
+    double remaining = orch.ledger().balance(member_id);
+    const auto charge_st = orch.ledger().charge(member_id, result.prompt_tokens,
+                                                result.completion_tokens, tier.billing, &charged,
+                                                &remaining);
+    if (!charge_st && charge_st.code == Errc::pressure) {
+      send_error(res, 402, "insufficient credits for this request", "invalid_request_error",
+                 "insufficient_credits");
+      return;
+    }
+
     std::ostringstream os;
     os << "{\"id\":\"" << escape(completion_id) << "\",\"object\":\""
        << (chat ? "chat.completion" : "text_completion") << "\",\"created\":" << now_unix()
@@ -495,11 +660,20 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
     os << ",\"finish_reason\":\"" << escape(result.finish_reason) << "\"}]"
        << ",\"usage\":{\"prompt_tokens\":" << result.prompt_tokens
        << ",\"completion_tokens\":" << result.completion_tokens
-       << ",\"total_tokens\":" << (result.prompt_tokens + result.completion_tokens) << "}"
-       << ",\"oracle\":{\"request_id\":\"" << escape(parsed.gen.request_id)
-       << "\",\"prefill_ms\":" << result.prefill_ms << ",\"decode_ms\":" << result.decode_ms
-       << ",\"tokens_per_second\":" << result.tokens_per_second << "}}";
+       << ",\"total_tokens\":" << (result.prompt_tokens + result.completion_tokens) << "}";
+    if (include_metadata) {
+      os << ",\"oracle\":{\"request_id\":\"" << escape(parsed.gen.request_id)
+         << "\",\"model_tier\":\"" << tier.label
+         << "\",\"credits_charged\":" << format_credits(charged)
+         << ",\"credits_remaining\":" << format_credits(remaining)
+         << ",\"prefill_ms\":" << result.prefill_ms << ",\"decode_ms\":" << result.decode_ms
+         << ",\"tokens_per_second\":" << result.tokens_per_second << "}";
+    }
+    os << "}";
     res.set_header("X-Oracle-Request-Id", parsed.gen.request_id);
+    res.set_header("X-Oracle-Model-Tier", tier.label);
+    res.set_header("X-Oracle-Credits-Charged", format_credits(charged));
+    res.set_header("X-Oracle-Credits-Remaining", format_credits(remaining));
     res.set_content(os.str(), "application/json");
   };
 
@@ -510,7 +684,8 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
 
   svr.Options(".*", [](const httplib::Request&, httplib::Response& res) {
     res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    res.set_header("Access-Control-Allow-Headers",
+                   "Authorization, Content-Type, X-Oracle-Include-Metadata, X-Oracle-Trust-Tier");
     res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.status = 204;
   });
@@ -520,8 +695,9 @@ Status run_openai_server(PipelineOrchestrator& orch, uint16_t port) {
     res.set_header("Referrer-Policy", "no-referrer");
   });
 
-  if (!svr.listen("0.0.0.0", static_cast<int>(port))) {
-    return Status::fail(Errc::io, "cannot bind the HTTP port " + std::to_string(port));
+  if (!svr.listen(orch.bind_host(), static_cast<int>(port))) {
+    return Status::fail(Errc::io, "cannot bind the HTTP port " + orch.bind_host() + ":" +
+                                      std::to_string(port));
   }
   return Status::OK();
 }

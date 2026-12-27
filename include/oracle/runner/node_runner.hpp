@@ -23,12 +23,23 @@ struct KvCache {
   void zeroize() noexcept;
 };
 
+struct StageRoles {
+  bool has_embed{true};
+  bool has_lm_head{true};
+};
+
 class NodeRunner {
  public:
   virtual ~NodeRunner() = default;
 
   virtual Status load_layers(const ModelMeta& model, LayerRange layers,
                              std::string_view weights_path) = 0;
+  virtual Status load_layers_with_roles(const ModelMeta& model, LayerRange layers,
+                                        std::string_view weights_path, StageRoles roles) {
+    (void)roles;
+    return load_layers(model, layers, weights_path);
+  }
+  virtual void zeroize_buffers() noexcept {}
   virtual Status load_layer_blob(uint32_t layer, std::span<const std::byte> blob) = 0;
   virtual Status forward(std::span<const std::byte> in, KvCache& kv, Tensor* out) = 0;
   virtual Status embed(std::span<const int32_t> tokens, Tensor* out) = 0;
@@ -41,6 +52,9 @@ class AccelerateRunner final : public NodeRunner {
  public:
   Status load_layers(const ModelMeta& model, LayerRange layers,
                      std::string_view weights_path) override;
+  Status load_layers_with_roles(const ModelMeta& model, LayerRange layers,
+                                std::string_view weights_path, StageRoles roles) override;
+  void zeroize_buffers() noexcept override;
   Status load_layer_blob(uint32_t layer, std::span<const std::byte> blob) override;
   Status forward(std::span<const std::byte> in, KvCache& kv, Tensor* out) override;
   Status embed(std::span<const int32_t> tokens, Tensor* out) override;
@@ -57,6 +71,7 @@ class AccelerateRunner final : public NodeRunner {
 
   ModelMeta model_{};
   LayerRange layers_{};
+  StageRoles roles_{};
 };
 
 class MetalNodeRunner final : public NodeRunner {
@@ -87,6 +102,9 @@ class LlamaCppRunner final : public NodeRunner {
   ~LlamaCppRunner() override;
   Status load_layers(const ModelMeta& model, LayerRange layers,
                      std::string_view weights_path) override;
+  Status load_layers_with_roles(const ModelMeta& model, LayerRange layers,
+                                std::string_view weights_path, StageRoles roles) override;
+  void zeroize_buffers() noexcept override;
   Status load_layer_blob(uint32_t layer, std::span<const std::byte> blob) override;
   Status forward(std::span<const std::byte> in, KvCache& kv, Tensor* out) override;
   Status embed(std::span<const int32_t> tokens, Tensor* out) override;

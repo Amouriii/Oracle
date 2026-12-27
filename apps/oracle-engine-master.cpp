@@ -55,7 +55,12 @@ void usage() {
       "  --model PATH         GGUF file, overriding [model] path\n"
       "  --runner KIND        auto | gguf | llamacpp | accelerate | metal\n"
       "  --port N             HTTP port, overriding the config\n"
+      "  --bind HOST          HTTP bind host (default 127.0.0.1)\n"
+      "  --allow-insecure-http allow binding plaintext HTTP to non-loopback HOST\n"
       "  --threads N          compute threads (default: one per hardware thread)\n"
+      "  --device FILTER      backend device filter (e.g. cpu, metal, cuda)\n"
+      "  --cpu-only           disable GPU devices during backend discovery\n"
+      "  --max-vram BYTES     cap reported GPU VRAM in bytes\n"
       "  --single             run the whole model on this node\n"
       "  --no-auth            disable API-key authentication (development only)\n"
       "  --api-key SECRET     install a single API key named 'cli'\n"
@@ -101,6 +106,9 @@ int main(int argc, char** argv) {
   std::string model_override;
   std::string cli_key;
   std::string tls_ca, tls_cert, tls_key, tls_pin;
+  std::string bind_host = "127.0.0.1";
+  bool allow_insecure_http = false;
+  oracle::compute::DeviceConfig device_cfg;
   oracle::NodeId id = 0;
   bool have_id = false;
   bool single = false;
@@ -128,6 +136,16 @@ int main(int argc, char** argv) {
       runner = next("a runner kind");
     } else if (a == "--port") {
       port_override = std::stoi(next("a port"));
+    } else if (a == "--bind") {
+      bind_host = next("a bind host");
+    } else if (a == "--allow-insecure-http") {
+      allow_insecure_http = true;
+    } else if (a == "--device") {
+      device_cfg.device_filter = next("a device filter");
+    } else if (a == "--cpu-only") {
+      device_cfg.cpu_only = true;
+    } else if (a == "--max-vram") {
+      device_cfg.max_vram_bytes = static_cast<uint64_t>(std::stoull(next("a byte count")));
     } else if (a == "--threads") {
       threads = std::stoi(next("a thread count"));
     } else if (a == "--single") {
@@ -215,7 +233,18 @@ int main(int argc, char** argv) {
     oracle::compute::set_thread_count(static_cast<int>(cfg.server.compute_threads));
   }
 
+  const bool is_loopback =
+      (bind_host == "127.0.0.1" || bind_host == "::1" || bind_host == "localhost");
+  if (!is_loopback && !allow_insecure_http) {
+    std::cerr << "refusing to bind plaintext HTTP to non-loopback host '" << bind_host
+              << "' (pass --allow-insecure-http to override)\n";
+    return 2;
+  }
+
   oracle::PipelineOrchestrator orch;
+  orch.configure_device(device_cfg);
+  orch.set_bind_host(bind_host);
+  orch.set_allow_insecure_http(allow_insecure_http);
   init_signal_pipe();
   std::atomic<bool> shutting_down{false};
   std::thread sig_watcher([&orch, &shutting_down] {
@@ -308,7 +337,7 @@ int main(int argc, char** argv) {
   std::cout << "  runner      " << (orch.runner() ? orch.runner()->name() : "none") << " / "
             << oracle::compute::backend_name() << " x" << oracle::compute::thread_count() << " threads\n";
   std::cout << "  auth        " << (cfg.security.require_api_key ? "required" : "DISABLED") << "\n";
-  std::cout << "  http        http://0.0.0.0:" << http_port << "  (dashboard at /)\n";
+  std::cout << "  http        http://" << bind_host << ":" << http_port << "  (dashboard at /)\n";
 
   st = orch.serve_openai(http_port);
   if (!st) {

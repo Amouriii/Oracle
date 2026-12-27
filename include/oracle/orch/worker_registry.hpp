@@ -54,13 +54,16 @@ struct WorkerResources {
   // Heartbeats travel over UDP and the activation stream over TCP; a node can
   // be answering one while the other is down, so liveness needs both.
   bool link_up{true};
+  std::string trust_tier{"standard"};   // standard | trusted | attested
+  std::string pool_role{"large_shard"}; // large_shard | small_executor
+  bool quarantined{false};
   uint32_t missed_heartbeats{0};
   uint64_t reconnects{0};
   std::chrono::steady_clock::time_point last_seen{};
   std::string last_error;
 
   [[nodiscard]] bool healthy() const noexcept {
-    return link_up && (state == WorkerState::Ready || state == WorkerState::Busy);
+    return link_up && !quarantined && (state == WorkerState::Ready || state == WorkerState::Busy);
   }
   [[nodiscard]] bool accepting() const noexcept {
     return healthy() && active_requests < std::max(1u, max_concurrent);

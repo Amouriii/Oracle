@@ -132,6 +132,17 @@ add_library(oracle_shard
 target_include_directories(oracle_shard PUBLIC include)
 target_link_libraries(oracle_shard PUBLIC oracle_tb3 PRIVATE oracle_warnings)
 
+# -------------------------------------------------------------- backends ------
+add_library(oracle_backends src/compute/backend_registry.cpp)
+target_include_directories(oracle_backends PUBLIC include)
+target_link_libraries(oracle_backends PUBLIC oracle_shard oracle_compute PRIVATE oracle_warnings)
+
+# --------------------------------------------------------------- economy ------
+add_library(oracle_economy src/economy/credit_ledger.cpp)
+target_include_directories(oracle_economy PUBLIC include)
+target_compile_features(oracle_economy PUBLIC cxx_std_20)
+target_link_libraries(oracle_economy PRIVATE oracle_warnings)
+
 # ---------------------------------------------------------------- model -------
 add_library(oracle_model
   src/model/gguf.cpp
@@ -180,6 +191,7 @@ add_library(oracle_security
   src/security/integrity.cpp
   src/security/audit_log.cpp
   src/security/gate.cpp
+  src/security/canary.cpp
 )
 target_include_directories(oracle_security PUBLIC include)
 target_link_libraries(oracle_security PUBLIC oracle_tb3 PRIVATE oracle_warnings)
@@ -191,10 +203,11 @@ add_library(oracle_orch
   src/orchestrator-core/scheduler.cpp
   src/orchestrator-core/worker_registry.cpp
   src/orchestrator-core/dashboard.cpp
+  src/orch/task_dag.cpp
 )
 target_include_directories(oracle_orch PUBLIC include)
 target_include_directories(oracle_orch SYSTEM PRIVATE third_party)
-target_link_libraries(oracle_orch PUBLIC oracle_runner oracle_security PRIVATE oracle_warnings)
+target_link_libraries(oracle_orch PUBLIC oracle_runner oracle_security oracle_backends oracle_economy PRIVATE oracle_warnings)
 
 # ------------------------------------------------------------------ apps ------
 add_executable(oracle-engine-master apps/oracle-engine-master.cpp)
@@ -213,7 +226,7 @@ target_link_libraries(oracle-model-info PRIVATE oracle_runner oracle_warnings)
 if(ORACLE_BUILD_TESTS)
   enable_testing()
   foreach(t ring_buffer protocol shard_plan pipeline_tiny transport_tcp tls_mtls gguf quant tokenizer
-            security scheduler json)
+            security scheduler json credit_ledger canary task_dag backend_registry)
     add_executable(test_${t} tests/test_${t}.cpp)
     target_include_directories(test_${t} PRIVATE tests)
     add_test(NAME ${t} COMMAND test_${t})
@@ -231,6 +244,10 @@ if(ORACLE_BUILD_TESTS)
   target_link_libraries(test_security PRIVATE oracle_security oracle_warnings)
   target_link_libraries(test_scheduler PRIVATE oracle_orch oracle_warnings)
   target_link_libraries(test_json PRIVATE oracle_tb3 oracle_warnings)
+  target_link_libraries(test_credit_ledger PRIVATE oracle_economy oracle_warnings)
+  target_link_libraries(test_canary PRIVATE oracle_security oracle_warnings)
+  target_link_libraries(test_task_dag PRIVATE oracle_orch oracle_warnings)
+  target_link_libraries(test_backend_registry PRIVATE oracle_backends oracle_warnings)
 endif()
 
 # ---------------------------------------------------------------- python ------

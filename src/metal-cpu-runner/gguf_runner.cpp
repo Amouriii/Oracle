@@ -182,6 +182,23 @@ uint64_t GgufRunner::kv_bytes(uint32_t max_seq, DType dtype) const {
 }
 
 Status GgufRunner::load_layers(const ModelMeta& model, LayerRange layers, std::string_view weights_path) {
+  return load_impl(model, layers, weights_path, false, StageRoles{});
+}
+
+Status GgufRunner::load_layers_with_roles(const ModelMeta& model, LayerRange layers,
+                                          std::string_view weights_path, StageRoles roles) {
+  return load_impl(model, layers, weights_path, true, roles);
+}
+
+void GgufRunner::zeroize_buffers() noexcept {
+  // Mapped weights are read-only; transient scratch buffers in forward() are
+  // cleansed on exit by ScrubGuard.
+}
+
+Status GgufRunner::load_impl(const ModelMeta& model, LayerRange layers, std::string_view weights_path,
+                             bool use_explicit_roles, StageRoles roles) {
+  explicit_roles_ = use_explicit_roles;
+  roles_ = roles;
   std::string path(weights_path.empty() ? model.path : std::string(weights_path));
   if (path.empty()) {
     return Status::fail(Errc::invalid_argument,
@@ -226,12 +243,16 @@ Status GgufRunner::load_layers(const ModelMeta& model, LayerRange layers, std::s
 
 Status GgufRunner::bind_weights() {
   blocks_.assign(layers_.count(), GgufLayer{});
+  embed_ = WeightView{};
+  output_ = WeightView{};
+  output_norm_.clear();
   resident_bytes_ = 0;
 
-  const bool first_stage = layers_.start == 0;
-  const bool last_stage = layers_.end == info_.n_layers;
+  const bool want_embed = explicit_roles_ ? roles_.has_embed : (layers_.start == 0);
+  const bool want_lm_head = explicit_roles_ ? roles_.has_lm_head : (layers_.end == info_.n_layers);
+  roles_ = StageRoles{want_embed, want_lm_head};
 
-  if (first_stage) {
+  if (want_embed) {
     auto st = bind_weight(file_, "token_embd.weight", &embed_, true, "embedding");
     if (!st) {
       return st;
@@ -280,7 +301,7 @@ Status GgufRunner::bind_weights() {
     L.loaded = true;
   }
 
-  if (last_stage) {
+  if (want_lm_head) {
     auto st = dequant_vector(file_, file_.find_tensor("output_norm.weight"), &output_norm_, "output_norm");
     if (!st) {
       return st;

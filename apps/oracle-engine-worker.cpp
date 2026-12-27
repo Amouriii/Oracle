@@ -51,6 +51,9 @@ void usage() {
       "  --model PATH    GGUF file, overriding [model] path\n"
       "  --runner KIND   auto | gguf | llamacpp | accelerate | metal\n"
       "  --threads N     compute threads\n"
+      "  --device FILTER backend device filter (e.g. cpu, metal, cuda)\n"
+      "  --cpu-only      disable GPU devices during backend discovery\n"
+      "  --max-vram BYTES cap reported GPU VRAM in bytes\n"
       "  --tls-ca PATH   CA certificate for inter-node TLS 1.3 mTLS\n"
       "  --tls-cert PATH node certificate for inter-node TLS 1.3 mTLS\n"
       "  --tls-key PATH  node private key for inter-node TLS 1.3 mTLS\n"
@@ -65,6 +68,7 @@ int main(int argc, char** argv) {
   std::string runner = "auto";
   std::string model_override;
   std::string tls_ca, tls_cert, tls_key, tls_pin;
+  oracle::compute::DeviceConfig device_cfg;
   oracle::NodeId id = 1;
   bool have_id = false;
   int threads = 0;
@@ -89,6 +93,12 @@ int main(int argc, char** argv) {
       runner = next("a runner kind");
     } else if (a == "--threads") {
       threads = std::stoi(next("a thread count"));
+    } else if (a == "--device") {
+      device_cfg.device_filter = next("a device filter");
+    } else if (a == "--cpu-only") {
+      device_cfg.cpu_only = true;
+    } else if (a == "--max-vram") {
+      device_cfg.max_vram_bytes = static_cast<uint64_t>(std::stoull(next("a byte count")));
     } else if (a == "--tls-ca") {
       tls_ca = next("a CA cert path");
     } else if (a == "--tls-cert") {
@@ -131,6 +141,7 @@ int main(int argc, char** argv) {
   }
 
   oracle::PipelineOrchestrator orch;
+  orch.configure_device(device_cfg);
   init_signal_pipe();
   std::thread sig_watcher([&orch] {
     char b = 0;

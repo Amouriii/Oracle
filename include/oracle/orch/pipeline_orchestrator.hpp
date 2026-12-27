@@ -12,6 +12,8 @@
 // by sequence rather than assuming the next frame is its own.
 
 #include "oracle/cluster_config.hpp"
+#include "oracle/compute/backend_registry.hpp"
+#include "oracle/economy/credit_ledger.hpp"
 #include "oracle/model/tokenizer.hpp"
 #include "oracle/orch/scheduler.hpp"
 #include "oracle/orch/worker_registry.hpp"
@@ -93,6 +95,9 @@ class PipelineOrchestrator {
   Status init(ClusterConfig cfg, std::unique_ptr<NodeRunner> runner, NodeId self);
   Status configure_security(const security::SecurityConfig& cfg);
   Status configure_scheduler(const SchedulerConfig& cfg);
+  void configure_device(const compute::DeviceConfig& cfg);
+  void set_bind_host(std::string host);
+  void set_allow_insecure_http(bool allow);
 
   Status start_transport();
   Status start_heartbeat();
@@ -124,6 +129,11 @@ class PipelineOrchestrator {
   WorkerRegistry& registry() { return registry_; }
   Scheduler& scheduler() { return scheduler_; }
   security::SecurityGate& security() { return security_; }
+  [[nodiscard]] const compute::BackendRegistry& backends() const noexcept { return backends_; }
+  [[nodiscard]] economy::CreditLedger& ledger() noexcept { return ledger_; }
+  [[nodiscard]] const economy::CreditLedger& ledger() const noexcept { return ledger_; }
+  [[nodiscard]] const std::string& bind_host() const noexcept { return bind_host_; }
+  [[nodiscard]] bool allow_insecure_http() const noexcept { return allow_insecure_http_; }
   [[nodiscard]] NodeId self() const noexcept { return self_; }
   [[nodiscard]] const std::vector<DagNode>& dag() const noexcept { return dag_; }
   [[nodiscard]] bool is_master() const;
@@ -182,6 +192,11 @@ class PipelineOrchestrator {
   WorkerRegistry registry_;
   Scheduler scheduler_;
   security::SecurityGate security_;
+  compute::DeviceConfig device_cfg_{};
+  compute::BackendRegistry backends_;
+  economy::CreditLedger ledger_;
+  std::string bind_host_{"127.0.0.1"};
+  bool allow_insecure_http_{false};
 
   mutable std::mutex hb_mu_;
   std::unordered_map<NodeId, HeartbeatState> hb_;

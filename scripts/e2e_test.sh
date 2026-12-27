@@ -146,6 +146,19 @@ api "http://127.0.0.1:${HTTP_PORT}/health" | grep -q '"status":"ok"' \
   || fail "/health did not report ok"; ok "/health"
 api "http://127.0.0.1:${HTTP_PORT}/v1/models" | grep -q '"object":"model"' \
   || fail "/v1/models"; ok "/v1/models"
+MODELS_JSON="$(api "http://127.0.0.1:${HTTP_PORT}/v1/models")"
+echo "${MODELS_JSON}" | grep -q '"id":"oracle-auto"' || fail "/v1/models missing oracle-auto"
+echo "${MODELS_JSON}" | grep -q '"id":"oracle-think"' || fail "/v1/models missing oracle-think"
+echo "${MODELS_JSON}" | grep -q '"id":"oracle-fast"' || fail "/v1/models missing oracle-fast"
+ok "/v1/models lists oracle-auto, oracle-think, oracle-fast"
+CREDITS_JSON="$(api "http://127.0.0.1:${HTTP_PORT}/v1/credits")"
+echo "${CREDITS_JSON}" | grep -q '"balance":' || fail "/v1/credits missing balance"
+echo "${CREDITS_JSON}" | grep -q '"policy":' || fail "/v1/credits missing policy"
+ok "/v1/credits"
+NODES_JSON="$(api "http://127.0.0.1:${HTTP_PORT}/v1/nodes")"
+echo "${NODES_JSON}" | grep -q '"local_backend":' || fail "/v1/nodes missing local_backend"
+echo "${NODES_JSON}" | grep -q '"trust_tier":"standard"' || fail "/v1/nodes missing trust_tier"
+ok "/v1/nodes"
 api "http://127.0.0.1:${HTTP_PORT}/metrics" | grep -q 'oracle_requests_total' \
   || fail "/metrics"; ok "/metrics"
 curl -fsS "http://127.0.0.1:${HTTP_PORT}/" | grep -q '<title>Oracle</title>' \
@@ -170,14 +183,40 @@ api -X POST "http://127.0.0.1:${HTTP_PORT}/v1/chat/completions" -d '{oops' \
 api -X POST "http://127.0.0.1:${HTTP_PORT}/v1/chat/completions" \
   -d '{"messages":[{"role":"user","content":"x"}],"max_tokens":999999}' \
   | grep -q 'exceeds the limit' || fail "max_tokens was not clamped"; ok "oversized max_tokens rejected"
+[[ "$(code -H "Authorization: Bearer ${KEY}" -H "X-Oracle-Trust-Tier: bogus" \
+      -X POST "http://127.0.0.1:${HTTP_PORT}/v1/chat/completions" \
+      -d '{"messages":[{"role":"user","content":"x"}],"max_tokens":4}')" == "400" ]] \
+  || fail "invalid trust tier was not rejected with 400"; ok "400 on invalid X-Oracle-Trust-Tier"
+[[ "$(code -H "Authorization: Bearer ${KEY}" -H "X-Oracle-Trust-Tier: attested" \
+      -X POST "http://127.0.0.1:${HTTP_PORT}/v1/chat/completions" \
+      -d '{"messages":[{"role":"user","content":"x"}],"max_tokens":4}')" == "503" ]] \
+  || fail "unavailable attested trust tier was not rejected with 503"; ok "503 on unavailable attested tier"
 
 echo
 echo "== inference across the mesh =="
-OUT="$(api -X POST "http://127.0.0.1:${HTTP_PORT}/v1/chat/completions" \
+OUT="$(api -D "${WORK}/chat.hdr" -X POST "http://127.0.0.1:${HTTP_PORT}/v1/chat/completions" \
   -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"hello world"}],"max_tokens":8,"temperature":0}')"
 echo "${OUT}" | grep -q '"object":"chat.completion"' || { echo "${OUT}"; fail "chat completion"; }
 echo "${OUT}" | grep -q '"completion_tokens":8' || { echo "${OUT}"; fail "wrong token count"; }
+echo "${OUT}" | grep -q '"oracle":' && { echo "${OUT}"; fail "strict OpenAI JSON should omit oracle block by default"; }
+ok "strict OpenAI JSON omits oracle block by default"
+grep -qi '^X-Oracle-Request-Id:' "${WORK}/chat.hdr" || fail "missing X-Oracle-Request-Id header"
+grep -qi '^X-Oracle-Model-Tier:' "${WORK}/chat.hdr" || fail "missing X-Oracle-Model-Tier header"
+grep -qi '^X-Oracle-Credits-Remaining:' "${WORK}/chat.hdr" || fail "missing X-Oracle-Credits-Remaining header"
+ok "response headers include X-Oracle-Request-Id, Model-Tier, Credits-Remaining"
+META_OUT="$(api -H 'X-Oracle-Include-Metadata: true' -X POST "http://127.0.0.1:${HTTP_PORT}/v1/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":0}')"
+echo "${META_OUT}" | grep -q '"oracle":' || { echo "${META_OUT}"; fail "X-Oracle-Include-Metadata: true did not include oracle block"; }
+ok "X-Oracle-Include-Metadata: true includes oracle block"
+for vm in oracle-auto oracle-think oracle-fast; do
+  VM_OUT="$(api -X POST "http://127.0.0.1:${HTTP_PORT}/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"'"${vm}"'","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0}')"
+  echo "${VM_OUT}" | grep -q '"object":"chat.completion"' || { echo "${VM_OUT}"; fail "virtual model ${vm} failed"; }
+done
+ok "oracle-auto, oracle-think, oracle-fast succeed over 2-node mTLS mesh"
 # Whatever the model produced, the response has to be parseable JSON: a client
 # that stops at the first bad byte would otherwise lose the response silently.
 if command -v python3 >/dev/null 2>&1; then

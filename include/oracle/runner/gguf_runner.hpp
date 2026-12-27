@@ -56,6 +56,9 @@ class GgufRunner final : public NodeRunner {
   ~GgufRunner() override;
 
   Status load_layers(const ModelMeta& model, LayerRange layers, std::string_view weights_path) override;
+  Status load_layers_with_roles(const ModelMeta& model, LayerRange layers,
+                                std::string_view weights_path, StageRoles roles) override;
+  void zeroize_buffers() noexcept override;
   Status load_layer_blob(uint32_t layer, std::span<const std::byte> blob) override;
   // `in` is [n_tokens, hidden] in the model's activation dtype; `out` is the
   // same shape after this node's layers.  Positions continue from kv.seq_len.
@@ -71,12 +74,16 @@ class GgufRunner final : public NodeRunner {
   [[nodiscard]] const model::Tokenizer& tokenizer() const noexcept { return tokenizer_; }
   [[nodiscard]] bool owns_embedding() const noexcept { return embed_.valid(); }
   [[nodiscard]] bool owns_output_head() const noexcept { return output_.valid(); }
+  [[nodiscard]] bool has_embed() const noexcept { return embed_.valid(); }
+  [[nodiscard]] bool has_lm_head() const noexcept { return output_.valid(); }
   [[nodiscard]] uint64_t resident_weight_bytes() const noexcept { return resident_bytes_; }
 
   // Bytes of KV cache this node needs for `max_seq` tokens of one sequence.
   [[nodiscard]] uint64_t kv_bytes(uint32_t max_seq, DType dtype) const;
 
  private:
+  Status load_impl(const ModelMeta& model, LayerRange layers, std::string_view weights_path,
+                   bool use_explicit_roles, StageRoles roles);
   Status bind_weights();
   Status forward_token(const float* in, float* out, KvCache& kv, uint32_t pos, GgufScratch& s) const;
 
@@ -85,6 +92,8 @@ class GgufRunner final : public NodeRunner {
   model::Tokenizer tokenizer_{};
   ModelMeta meta_{};
   LayerRange layers_{};
+  StageRoles roles_{};
+  bool explicit_roles_{false};
   std::vector<GgufLayer> blocks_;
   WeightView embed_{};
   WeightView output_{};

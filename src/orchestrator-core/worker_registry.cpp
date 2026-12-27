@@ -84,7 +84,9 @@ std::string WorkerResources::encode_heartbeat() const {
      << ";vram_free=" << vram_free_bytes << ";resident=" << resident_weight_bytes
      << ";active=" << active_requests << ";queued=" << queue_depth << ";maxc=" << max_concurrent
      << ";gpu=" << (gpu_present ? 1 : 0) << ";l0=" << layers.start << ";l1=" << layers.end
-     << ";runner=" << runner << ";model=" << model;
+     << ";runner=" << runner << ";model=" << model
+     << ";trust=" << trust_tier << ";pool=" << pool_role
+     << ";quarantined=" << (quarantined ? 1 : 0);
   return os.str();
 }
 
@@ -111,6 +113,9 @@ std::string WorkerResources::to_json() const {
      << ",\"heartbeat\":{\"age_ms\":" << age_ms << ",\"missed\":" << missed_heartbeats
      << ",\"reconnects\":" << reconnects << "}"
      << ",\"link_up\":" << (link_up ? "true" : "false")
+     << ",\"trust_tier\":\"" << json_escape(trust_tier) << "\""
+     << ",\"pool_role\":\"" << json_escape(pool_role) << "\""
+     << ",\"quarantined\":" << (quarantined ? "true" : "false")
      << ",\"accepting\":" << (accepting() ? "true" : "false");
   if (!last_error.empty()) {
     os << ",\"last_error\":\"" << json_escape(last_error) << "\"";
@@ -197,6 +202,17 @@ void WorkerRegistry::note_heartbeat(NodeId id, std::string_view payload) {
   w.layers.end = static_cast<uint32_t>(to_u64(kv, "l1", w.layers.end));
   w.runner = to_str(kv, "runner", w.runner);
   w.model = to_str(kv, "model", w.model);
+  const std::string trust = to_str(kv, "trust", {});
+  if (trust == "standard" || trust == "trusted" || trust == "attested") {
+    w.trust_tier = trust;
+  }
+  const std::string pool = to_str(kv, "pool", {});
+  if (pool == "large_shard" || pool == "small_executor") {
+    w.pool_role = pool;
+  }
+  if (to_u64(kv, "quarantined", 0) != 0) {
+    w.quarantined = true;
+  }
   if (w.active_requests > 0 && w.state == WorkerState::Ready) {
     w.state = WorkerState::Busy;
   } else if (w.active_requests == 0 && w.state == WorkerState::Busy) {

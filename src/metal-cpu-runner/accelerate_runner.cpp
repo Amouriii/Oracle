@@ -83,12 +83,24 @@ void KvCache::reset() { zeroize(); }
 Status AccelerateRunner::load_layers(const ModelMeta& model, LayerRange layers, std::string_view) {
   model_ = model;
   layers_ = layers;
+  roles_ = StageRoles{true, true};
   // Every weight this runner uses is an identity, so none of them is stored.
   // Materialising them as dense matrices would cost n_layers * 2 * hidden^2
   // floats -- about 43 GB at the 70B-shaped defaults, which is how a node with
   // no model configured used to die of bad_alloc at startup.
   return Status::OK();
 }
+
+Status AccelerateRunner::load_layers_with_roles(const ModelMeta& model, LayerRange layers,
+                                                std::string_view weights_path, StageRoles roles) {
+  auto st = load_layers(model, layers, weights_path);
+  if (st) {
+    roles_ = roles;
+  }
+  return st;
+}
+
+void AccelerateRunner::zeroize_buffers() noexcept {}
 
 // The embedding and output "matrices" are the identity restricted to the first
 // min(n_vocab, hidden) rows: row t is one-hot at column t, and every row beyond

@@ -37,12 +37,16 @@ uint64_t splitmix64(uint64_t* state) {
 std::vector<DagNode> build_linear_dag(const ClusterConfig& cfg) {
   std::vector<DagNode> dag;
   dag.reserve(cfg.nodes.size());
+  const auto* master = cfg.master();
+  const NodeId gateway_id = master ? master->id : (cfg.nodes.empty() ? 0 : cfg.nodes.front().id);
   for (size_t i = 0; i < cfg.nodes.size(); ++i) {
     DagNode n;
     n.id = cfg.nodes[i].id;
     n.layers = cfg.nodes[i].layers;
-    n.is_embed = (i == 0);
-    n.is_lm_head = (i + 1 == cfg.nodes.size());
+    // Gateway-owned privacy topology: only the master/gateway owns token
+    // embedding and lm_head; workers see intermediate hidden states only.
+    n.is_embed = (n.id == gateway_id);
+    n.is_lm_head = (n.id == gateway_id);
     dag.push_back(n);
   }
   return dag;
@@ -136,7 +140,16 @@ Status PipelineOrchestrator::init(ClusterConfig cfg, std::unique_ptr<NodeRunner>
     model_name_ = cfg_.model.name.empty() ? "oracle" : cfg_.model.name;
   }
 
-  st = runner_->load_layers(cfg_.model, me->layers, cfg_.model.path);
+  const uint64_t vram_bytes = static_cast<uint64_t>(std::max(0.0, me->vram_budget_gb) * (1ull << 30));
+  st = backends_.discover(device_cfg_, vram_bytes);
+  if (!st) {
+    return st;
+  }
+
+  const auto* master = cfg_.master();
+  const bool is_gateway = single_node() || (master && me->id == master->id);
+  const StageRoles roles{is_gateway, is_gateway};
+  st = runner_->load_layers_with_roles(cfg_.model, me->layers, cfg_.model.path, roles);
   if (!st) {
     return st;
   }
@@ -188,6 +201,18 @@ Status PipelineOrchestrator::configure_security(const security::SecurityConfig& 
 Status PipelineOrchestrator::configure_scheduler(const SchedulerConfig& cfg) {
   scheduler_.configure(cfg);
   return Status::OK();
+}
+
+void PipelineOrchestrator::configure_device(const compute::DeviceConfig& cfg) {
+  device_cfg_ = cfg;
+}
+
+void PipelineOrchestrator::set_bind_host(std::string host) {
+  bind_host_ = host.empty() ? "127.0.0.1" : std::move(host);
+}
+
+void PipelineOrchestrator::set_allow_insecure_http(bool allow) {
+  allow_insecure_http_ = allow;
 }
 
 Status PipelineOrchestrator::build_dag() {
@@ -311,6 +336,11 @@ void PipelineOrchestrator::publish_local_status() {
   w.queue_depth = stats.queued;
   if (is_master()) {
     w.active_requests = stats.running;
+  }
+  w.pool_role = compute::capability_tier_name(backends_.tier());
+  if (auto prev = registry_.get(self_)) {
+    w.trust_tier = prev->trust_tier;
+    w.quarantined = prev->quarantined;
   }
   registry_.upsert(w);
   tx_.set_heartbeat_payload(w.encode_heartbeat());
@@ -466,6 +496,7 @@ void PipelineOrchestrator::router_loop() {
       }
     }
     if (!ch) {
+      t.zeroize();
       continue;  // a cancelled or timed-out request; drop the late frame
     }
     std::lock_guard<std::mutex> cg(ch->mu);
@@ -663,6 +694,7 @@ Status PipelineOrchestrator::run_stage(Tensor in, uint64_t seq_id, KvCache& kv, 
   // This node's own layers first, then hand the activations to the next hop.
   Tensor hidden;
   auto st = local_forward(in, kv, &hidden, false);
+  in.zeroize();
   if (!st) {
     return st;
   }
@@ -684,6 +716,7 @@ Status PipelineOrchestrator::run_stage(Tensor in, uint64_t seq_id, KvCache& kv, 
 
   const NodeId next = next_hop();
   st = tx_.send_tensor(next, hidden);
+  hidden.zeroize();
   if (!st) {
     registry_.mark_dead(next, st.message);
     return Status::fail(st.code, "sending activations to node " + std::to_string(next) + ": " + st.message);
@@ -691,13 +724,23 @@ Status PipelineOrchestrator::run_stage(Tensor in, uint64_t seq_id, KvCache& kv, 
 
   std::unique_lock<std::mutex> lk(ch->mu);
   if (!ch->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return ch->ready; })) {
-    return Status::fail(Errc::timeout, "no logits came back for sequence " + std::to_string(seq_id) +
-                                           " within " + std::to_string(timeout_ms) + " ms");
+    return Status::fail(Errc::timeout, "no hidden states came back for sequence " +
+                                           std::to_string(seq_id) + " within " +
+                                           std::to_string(timeout_ms) + " ms");
   }
   if (ch->failed) {
     return Status::fail(Errc::io, ch->error);
   }
-  *logits = std::move(ch->payload);
+  // Gateway-owned lm_head: compute final logits locally on the master so
+  // workers never see token ids or output vocabulary distributions.
+  Tensor final_hidden = std::move(ch->payload);
+  lk.unlock();
+  st = runner_->lm_head(final_hidden.payload, logits);
+  final_hidden.zeroize();
+  if (!st) {
+    return st;
+  }
+  logits->header.seq_id = seq_id;
   return Status::OK();
 }
 
@@ -1034,7 +1077,8 @@ Status PipelineOrchestrator::run_worker_loop() {
     }
 
     Tensor out;
-    st = local_forward(in, *kv, &out, last);
+    // Workers never own lm_head: always forward hidden states only.
+    st = local_forward(in, *kv, &out, /*want_logits=*/false);
     in.zeroize();
     if (!st) {
       security_.audit().warn("worker", "seq-" + std::to_string(in.header.seq_id),
@@ -1148,19 +1192,36 @@ std::string PipelineOrchestrator::health_json() const {
 
 std::string PipelineOrchestrator::models_json() const {
   std::ostringstream os;
-  os << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(model_name_)
-     << "\",\"object\":\"model\",\"created\":0,\"owned_by\":\"oracle\"";
-  os << ",\"oracle\":{\"n_layers\":" << cfg_.model.n_layers
-     << ",\"hidden_dim\":" << cfg_.model.hidden_dim << ",\"n_heads\":" << cfg_.model.n_heads
-     << ",\"n_kv_heads\":" << cfg_.model.n_kv_heads << ",\"n_vocab\":" << cfg_.model.n_vocab
-     << ",\"context_length\":" << cfg_.model.max_seq
-     << ",\"weight_bytes\":" << cfg_.model.total_weight_bytes;
-  if (const auto* g = gguf_backend()) {
-    os << ",\"quantization\":\"" << json_escape(g->info().quantization) << "\""
-       << ",\"architecture\":\"" << json_escape(g->info().architecture) << "\""
-       << ",\"parameters\":" << g->info().param_count;
+  os << "{\"object\":\"list\",\"data\":[";
+  const char* virtual_models[] = {"oracle-auto", "oracle-think", "oracle-fast"};
+  bool first = true;
+  bool model_already_listed = false;
+  for (const char* vm : virtual_models) {
+    if (!first) {
+      os << ",";
+    }
+    first = false;
+    if (model_name_ == vm) {
+      model_already_listed = true;
+    }
+    os << "{\"id\":\"" << vm << "\",\"object\":\"model\",\"created\":0,\"owned_by\":\"oracle\"}";
   }
-  os << ",\"shards\":" << cfg_.nodes.size() << "}}]}";
+  if (!model_already_listed) {
+    os << ",{\"id\":\"" << json_escape(model_name_)
+       << "\",\"object\":\"model\",\"created\":0,\"owned_by\":\"oracle\""
+       << ",\"oracle\":{\"n_layers\":" << cfg_.model.n_layers
+       << ",\"hidden_dim\":" << cfg_.model.hidden_dim << ",\"n_heads\":" << cfg_.model.n_heads
+       << ",\"n_kv_heads\":" << cfg_.model.n_kv_heads << ",\"n_vocab\":" << cfg_.model.n_vocab
+       << ",\"context_length\":" << cfg_.model.max_seq
+       << ",\"weight_bytes\":" << cfg_.model.total_weight_bytes;
+    if (const auto* g = gguf_backend()) {
+      os << ",\"quantization\":\"" << json_escape(g->info().quantization) << "\""
+         << ",\"architecture\":\"" << json_escape(g->info().architecture) << "\""
+         << ",\"parameters\":" << g->info().param_count;
+    }
+    os << ",\"shards\":" << cfg_.nodes.size() << "}}";
+  }
+  os << "]}";
   return os.str();
 }
 

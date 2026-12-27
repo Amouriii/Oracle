@@ -62,13 +62,19 @@ Status LlamaCppRunner::spawn_rpc(const std::string& binary, uint16_t port) {
 
 Status LlamaCppRunner::load_layers(const ModelMeta& model, LayerRange layers,
                                    std::string_view weights_path) {
+  return load_layers_with_roles(model, layers, weights_path,
+                                StageRoles{layers.start == 0, layers.end == model.n_layers});
+}
+
+Status LlamaCppRunner::load_layers_with_roles(const ModelMeta& model, LayerRange layers,
+                                              std::string_view weights_path, StageRoles roles) {
   model_ = model;
   layers_ = layers;
   weights_path_ = weights_path.empty() ? model.path : std::string(weights_path);
 
   if (!weights_path_.empty()) {
     auto gguf = make_gguf_runner();
-    auto st = gguf->load_layers(model, layers, weights_path_);
+    auto st = gguf->load_layers_with_roles(model, layers, weights_path_, roles);
     if (st) {
       impl_ = std::move(gguf);
       if (auto* g = dynamic_cast<GgufRunner*>(impl_.get())) {
@@ -87,12 +93,18 @@ Status LlamaCppRunner::load_layers(const ModelMeta& model, LayerRange layers,
   // No weights configured: fall back to the identity runner so the transport
   // and orchestration layers can still be exercised end to end.
   auto acc = make_accelerate_runner();
-  auto st = acc->load_layers(model, layers, {});
+  auto st = acc->load_layers_with_roles(model, layers, {}, roles);
   if (!st) {
     return st;
   }
   impl_ = std::move(acc);
   return Status::OK();
+}
+
+void LlamaCppRunner::zeroize_buffers() noexcept {
+  if (impl_) {
+    impl_->zeroize_buffers();
+  }
 }
 
 Status LlamaCppRunner::load_layer_blob(uint32_t layer, std::span<const std::byte> blob) {

@@ -172,6 +172,35 @@ int main() {
   std::cout << "pipeline split " << split << "/" << m.n_layers << " max logit delta " << max_diff << "\n";
   CHECK(max_diff < 1e-4);
 
+  // ---- gateway-owned embed + lm_head split parity ------------------------
+  // Node 0 owns embed + [0, split) + lm_head; Node 1 owns [split, L) only
+  // (has_embed() == false && has_lm_head() == false) and returns hidden states.
+  oracle::GgufRunner gw_node0, gw_node1;
+  CHECK(gw_node0.load_layers_with_roles(meta, {0, split}, path, oracle::StageRoles{true, true}).ok());
+  CHECK(gw_node1.load_layers_with_roles(meta, {split, m.n_layers}, path, oracle::StageRoles{false, false})
+            .ok());
+  CHECK(gw_node0.has_embed() && gw_node0.has_lm_head());
+  CHECK(!gw_node1.has_embed() && !gw_node1.has_lm_head());
+
+  oracle::KvCache kv_gw0, kv_gw1;
+  CHECK(kv_gw0.allocate(layout_for(m, split, oracle::DType::F32)).ok());
+  CHECK(kv_gw1.allocate(layout_for(m, m.n_layers - split, oracle::DType::F32)).ok());
+
+  oracle::Tensor ge, gh0, gh1, gl;
+  CHECK(gw_node0.embed(prompt, &ge).ok());
+  CHECK(gw_node0.forward(ge.payload, kv_gw0, &gh0).ok());
+  CHECK(gw_node1.forward(gh0.payload, kv_gw1, &gh1).ok());
+  CHECK(gw_node0.lm_head(gh1.payload, &gl).ok());
+  const auto gw_logits = logits_of(gl);
+  CHECK(gw_logits.size() == single.size());
+  double gw_max_diff = 0.0;
+  for (size_t i = 0; i < single.size(); ++i) {
+    gw_max_diff = std::max(gw_max_diff, static_cast<double>(std::abs(single[i] - gw_logits[i])));
+  }
+  std::cout << "gateway-owned split " << split << "/" << m.n_layers << " max logit delta "
+            << gw_max_diff << "\n";
+  CHECK(gw_max_diff < 1e-4);
+
   // ---- decode step continues the KV cache --------------------------------
   const int32_t next = static_cast<int32_t>(std::max_element(single.begin(), single.end()) -
                                             single.begin());
